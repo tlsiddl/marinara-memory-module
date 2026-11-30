@@ -859,8 +859,8 @@
       <div class="paper">
         <h2>최근 회상</h2>
         ${rc.at
-          ? `<p class="hint">${rc.used === 'model' ? '기억 모델이 골랐습니다' : '빠른 방식으로 골랐습니다'} · ${(rc.ms / 1000).toFixed(1)}초</p>
-             ${rc.picks?.length ? rc.picks.map((p) => `<p><span class="pill">${esc(p.id)}</span> ${esc(shown(p.title || ''))}${p.why ? `<br><small>${esc(p.why)}</small>` : ''}</p>`).join('') : '<p class="hint">고른 장면이 없습니다.</p>'}
+          ? `<p class="hint">${rc.used === 'model' ? '기억 모델이 골랐습니다' : rc.used === 'skip' ? '가까운 지난 일이 없어 회상을 건너뛰었습니다' : '빠른 방식으로 골랐습니다'} · ${(rc.ms / 1000).toFixed(1)}초</p>
+             ${rc.picks?.length ? rc.picks.map((p) => `<p><span class="pill">${esc(p.id)}</span> ${esc(shown(p.title || ''))}${pickNote(p) ? `<br><small>${esc(pickNote(p))}</small>` : ''}</p>`).join('') : '<p class="hint">고른 장면이 없습니다.</p>'}
              ${rc.raw?.length ? `<small>원문에서 찾은 대목: ${rc.raw.map((x) => `${x.number}번`).join(', ')}</small>` : ''}
              ${rc.error ? `<div class="note">${esc(rc.error)}</div>` : ''}`
           : '<p class="hint">다음 답변부터 표시됩니다.</p>'}
@@ -1799,12 +1799,18 @@
     return `<div class="paper"><h2>왜 이 기억이 들어갔나</h2><p class="hint">아래 이유는 보여 주기만 하며, 기억 칸의 글에는 들어가지 않습니다. <b>중요</b>는 정해진 크기 안에서 먼저 넣고, <b>빼기</b>는 자동으로 넣지 않습니다(기록은 지워지지 않고 서재에 그대로 있습니다).</p>${sections}${left}</div>`;
   }
 
+  /** How sure the memory model was of a pick, and why when it said so. */
+  function pickNote(p) {
+    const sure = { high: '확신함', mid: '그럴듯함' }[p?.sure] || '';
+    return [sure, p?.why].filter(Boolean).join(' · ');
+  }
+
   /** Which scenes came up for the last reply, and why; plus what the meaning search found. */
   function recallCard() {
     const rc = info.recall || {};
     if (!rc.picks?.length && !rc.semantic?.length && !rc.semanticError) return '';
     const scene = (id) => store?.scenes.find((x) => x.id === id);
-    const picks = (rc.picks || []).map((p) => `<a href="#" class="record-link record-row" data-goto-scene="${esc(p.id)}"><span class="pill">떠오름</span><span class="row-main"><b>${esc(shown(p.title || scene(p.id)?.title || p.id))}</b><small>${esc(p.id)}${p.why ? ` · ${esc(p.why)}` : ''}</small></span><span class="chip-arrow">›</span></a>`).join('');
+    const picks = (rc.picks || []).map((p) => `<a href="#" class="record-link record-row" data-goto-scene="${esc(p.id)}"><span class="pill">떠오름</span><span class="row-main"><b>${esc(shown(p.title || scene(p.id)?.title || p.id))}</b><small>${esc(p.id)}${pickNote(p) ? ` · ${esc(pickNote(p))}` : ''}</small></span><span class="chip-arrow">›</span></a>`).join('');
     const near = (rc.semantic || []).map((x) => sceneLink({ id: x.id, title: x.title || x.id }, `${x.score}${x.strong ? ' · 뚜렷함' : ''}`)).join('');
     return `<div class="paper"><h2>이번 답변에 떠오른 장면</h2>
       ${picks ? `<div class="record-list">${picks}</div>` : '<p class="hint">고른 장면이 없습니다.</p>'}
@@ -1820,8 +1826,8 @@
     const r = recallTest;
     const row = (id, title, tag, note) => `<a href="#" class="record-link record-row" data-goto-scene="${esc(id)}"><span class="pill">${tag}</span><span class="row-main"><b>${esc(title || id)}</b><small>${esc(id)}${note ? ` · ${esc(note)}` : ''}</small></span><span class="chip-arrow">›</span></a>`;
     const result = r
-      ? `<h3>떠오를 장면 (장면 통째로 · 설정의 회상 양만큼 들어갑니다)</h3>${r.picks.length ? `<div class="record-list">${r.picks.map((p) => row(p.id, p.title, '떠오름', p.why)).join('')}</div>` : '<p class="hint">떠오를 장면이 없습니다.</p>'}
-        <p class="hint">방식: ${r.used === 'model' ? '기억 모델이 고름' : '빠른 방식'} · ${(r.ms / 1000).toFixed(1)}초 · 회상 후보 ${r.candidates}개${r.alreadyShown ? ` · ${esc(r.alreadyShown)}는 원문이나 전체 장면으로 이미 들어가 있어 회상 대상이 아닙니다` : ''}</p>
+      ? `<h3>떠오를 장면 (장면 통째로 · 설정의 회상 양만큼 들어갑니다)</h3>${r.picks.length ? `<div class="record-list">${r.picks.map((p) => row(p.id, p.title, '떠오름', pickNote(p))).join('')}</div>` : '<p class="hint">떠오를 장면이 없습니다.</p>'}
+        <p class="hint">방식: ${r.used === 'model' ? '기억 모델이 고름' : r.used === 'skip' ? '건너뜀 (가까운 지난 일 없음)' : '빠른 방식'} · ${(r.ms / 1000).toFixed(1)}초 · 회상 후보 ${r.candidates}개${r.alreadyShown ? ` · ${esc(r.alreadyShown)}는 원문이나 전체 장면으로 이미 들어가 있어 회상 대상이 아닙니다` : ''}</p>
         ${r.error ? `<div class="note">${esc(r.error)}</div>` : ''}
         <h3>뜻이 가까운 장면 (임베딩 · 위에 없는 것은 그 사건만 들어갑니다)</h3>${r.vectors ? (r.semantic.length ? `<div class="record-list">${r.semantic.map((x) => row(x.id, x.title, String(x.score), `${x.strong ? '뚜렷함 · ' : ''}${x.event ? `가까운 사건: ${x.event}` : '장면 개요'}`)).join('')}</div>` : `<p class="hint">찾지 못했습니다${r.semanticError ? `: ${esc(r.semanticError)}` : ''}.</p>`) : '<p class="hint">꺼져 있습니다. 설정에서 임베딩 모델을 정하면 켜집니다.</p>'}
         <h3>드문 낱말로 찾은 장면</h3>${r.direct ? `<div class="record-list">${row(r.direct.id, r.direct.title, '낱말', r.direct.hits.join(', '))}</div>` : '<p class="hint">없습니다.</p>'}
@@ -1964,6 +1970,27 @@
           <option value="less" ${serverSettings?.recallAmount === 'less' ? 'selected' : ''}>적게 — 장면 2개, 원문 1곳 (기억을 늘어놓는 느낌이 들 때)</option>
           <option value="normal" ${!serverSettings?.recallAmount || serverSettings?.recallAmount === 'normal' ? 'selected' : ''}>보통 — 장면 4개, 가까운 사건 3개, 원문 2곳</option>
           <option value="more" ${serverSettings?.recallAmount === 'more' ? 'selected' : ''}>많이 — 장면 6개, 가까운 사건 6개, 원문 2곳</option></select></label>
+        <label>회상 자세함<select id="setRecallDetail">
+          <option value="full" ${!serverSettings?.recallDetail || serverSettings?.recallDetail === 'full' ? 'selected' : ''}>모두 자세히 (기본)</option>
+          <option value="split" ${serverSettings?.recallDetail === 'split' ? 'selected' : ''}>A 나눠서 — 앞 장면 2개만 자세히, 가까운 사건 2개</option>
+          <option value="lean" ${serverSettings?.recallDetail === 'lean' ? 'selected' : ''}>B 더 적게 — A에서 가까운 사건 1개, 낱말 적중 끔</option></select></label>
+        <label>기억 모델이 보는 목차 길이<select id="setRecallToc">
+          <option value="normal" ${!serverSettings?.recallToc || serverSettings?.recallToc === 'normal' ? 'selected' : ''}>보통 — 50,000자 (기본)</option>
+          <option value="medium" ${serverSettings?.recallToc === 'medium' ? 'selected' : ''}>중간 — 30,000자</option>
+          <option value="short" ${serverSettings?.recallToc === 'short' ? 'selected' : ''}>짧게 — 20,000자</option></select></label>
+        <label>떠올릴 장면 고르기<select id="setRecallPick">
+          <option value="default" ${!serverSettings?.recallPick || serverSettings?.recallPick === 'default' ? 'selected' : ''}>지금처럼 — 기억 모델이 고른 대로 (기본)</option>
+          <option value="mix" ${serverSettings?.recallPick === 'mix' ? 'selected' : ''}>섞기 — 확신하는 장면 모두와 그럴듯한 장면 2개까지</option>
+          <option value="high" ${serverSettings?.recallPick === 'high' ? 'selected' : ''}>확신하는 장면만 (더 적게)</option></select></label>
+        <label>고른 이유 받기<select id="setRecallReason">
+          <option value="on" ${serverSettings?.recallReason !== false ? 'selected' : ''}>받기 (기본)</option>
+          <option value="off" ${serverSettings?.recallReason === false ? 'selected' : ''}>빼기 — 더 빠름 · 이유 대신 확신 정도만 보임</option></select></label>
+        <label>가까운 지난 일이 없을 때<select id="setRecallSkip">
+          <option value="off" ${serverSettings?.recallSkip === true ? '' : 'selected'}>그대로 회상 (기본)</option>
+          <option value="on" ${serverSettings?.recallSkip === true ? 'selected' : ''}>건너뛰기 — 임베딩이 Qwen3-Embedding-8B일 때, 가장 가까운 장면도 0.48보다 멀면 기억 모델을 부르지 않음</option></select></label>
+        <label>그럴듯한 장면<select id="setRecallAgree">
+          <option value="off" ${serverSettings?.recallAgree === true ? '' : 'selected'}>그대로 넣기 (기본)</option>
+          <option value="on" ${serverSettings?.recallAgree === true ? 'selected' : ''}>뜻 찾기 25위 안에 있을 때만 — 섞기에서 확신하지 않는 장면만 해당</option></select></label>
         <label>지난 이야기 흐름 길이 (챕터와 '꼭 기억할 세부 사항')<select id="setChapterLength">
           <option value="short" ${serverSettings?.chapterLength === 'short' ? 'selected' : ''}>짧게 — 2,000자 (약 1,000토큰)</option>
           <option value="normal" ${!serverSettings?.chapterLength || serverSettings?.chapterLength === 'normal' ? 'selected' : ''}>보통 — 4,000자 (약 2,000토큰, 기본)</option>
@@ -3380,6 +3407,12 @@
         const connection = root.querySelector('#setConnection')?.value;
         const recall = root.querySelector('#setRecall')?.value;
         const amount = root.querySelector('#setRecallAmount')?.value;
+        const detail = root.querySelector('#setRecallDetail')?.value;
+        const toc = root.querySelector('#setRecallToc')?.value;
+        const pick = root.querySelector('#setRecallPick')?.value;
+        const reason = root.querySelector('#setRecallReason')?.value;
+        const skip = root.querySelector('#setRecallSkip')?.value;
+        const agree = root.querySelector('#setRecallAgree')?.value;
         const length = root.querySelector('#setChapterLength')?.value;
         const style = root.querySelector('#setRecallStyle')?.value;
         const attribution = root.querySelector('#setAttributionCheck')?.value;
@@ -3389,6 +3422,12 @@
         if (connection && connection !== (serverSettings?.connection || '')) changes.push(['/settings', { connection }]);
         if (recall && recall !== (serverSettings?.recall || 'model')) changes.push(['/settings/recall', { mode: recall }]);
         if (amount && amount !== (serverSettings?.recallAmount || 'normal')) changes.push(['/settings/recall-amount', { amount }]);
+        if (detail && detail !== (serverSettings?.recallDetail || 'full')) changes.push(['/settings/recall-detail', { detail }]);
+        if (toc && toc !== (serverSettings?.recallToc || 'normal')) changes.push(['/settings/recall-toc', { length: toc }]);
+        if (pick && pick !== (serverSettings?.recallPick || 'default')) changes.push(['/settings/recall-pick', { pick }]);
+        if (reason && reason !== (serverSettings?.recallReason === false ? 'off' : 'on')) changes.push(['/settings/recall-reason', { on: reason === 'on' }]);
+        if (skip && skip !== (serverSettings?.recallSkip === true ? 'on' : 'off')) changes.push(['/settings/recall-skip', { on: skip === 'on' }]);
+        if (agree && agree !== (serverSettings?.recallAgree === true ? 'on' : 'off')) changes.push(['/settings/recall-agree', { on: agree === 'on' }]);
         if (length && length !== (serverSettings?.chapterLength || 'normal')) changes.push(['/settings/chapter-length', { length }]);
         if (style && style !== (serverSettings?.recallStyle || 'natural')) changes.push(['/settings/recall-style', { style }]);
         if (attribution && attribution !== (serverSettings?.attributionCheck || 'default')) changes.push(['/settings/attribution-check', { mode: attribution }]);
