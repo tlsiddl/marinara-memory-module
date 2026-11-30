@@ -27,6 +27,51 @@ const RECALL_PROMPT = `너는 장기 롤플레이의 기억 관리자야. 곧 �
 
 출력 형식: {"recall":[{"scene":"S12","why":"짧은 이유"}]}`;
 
+/**
+ * How sure a pick must be ("고르기"). The model filled all four places nearly every turn, with scenes that only shared a
+ * mood or a topic with the talk. strict: told again, in plain words, that few or none is right. sure: each pick says
+ * how sure it is; low ones are left out (mix: all the sure ones and two likely ones; high: only the sure ones). basis: each pick quotes the words of the new
+ * message that point at it; a quote that is not in the message leaves the pick out.
+ */
+const PICK_MODES = ['default', 'strict', 'sure', 'mix', 'high', 'basis'];
+/** mix: every sure pick, and this many that are only likely. */
+const MIX_MIDS = 2;
+const PICK_NOTES = {
+  strict: `
+확신이 없으면 고르지 마. 대부분의 차례는 0~2개면 충분하고, 4개를 채우려 하지 마. 화제나 분위기가 비슷하다는 이유만으로 고르지 마.
+각 장면마다 스스로 물어봐: "이 장면을 모르면 다음 답변이 틀리거나 어색해지나?" 아니면 빼. 방금 메시지가 지난 일을 가리키지 않으면 빈 배열이 맞는 답이야.`,
+  sure: `
+각 장면에 얼마나 확신하는지 적어: "high"(방금 메시지가 그 일을 분명히 가리킴) · "mid"(꼭 필요해 보이지만 분명하지 않음) · "low"(관련 있을 뿐임).`,
+  basis: `
+각 장면에 방금 메시지 중 그 장면을 가리키는 말을 원문 그대로 "words"에 옮겨 적어. 그런 말이 없으면 그 장면은 고르지 마. 방금 메시지가 지난 일을 가리키지 않으면 빈 배열이 맞는 답이야.`,
+};
+const PICK_FORMATS = {
+  sure: '출력 형식: {"recall":[{"scene":"S12","sure":"high","why":"짧은 이유"}]}',
+  basis: '출력 형식: {"recall":[{"scene":"S12","words":"방금 메시지의 말 그대로","why":"짧은 이유"}]}',
+};
+/** The recall instructions for a pick mode: the note goes before the output format, and the format shows what to add. */
+function recallPrompt(pick = 'default') {
+  const kind = pick === 'high' || pick === 'mix' ? 'sure' : pick;
+  const note = PICK_NOTES[kind];
+  if (!note) return RECALL_PROMPT;
+  const at = RECALL_PROMPT.indexOf('출력 형식:');
+  const format = PICK_FORMATS[kind] || RECALL_PROMPT.slice(at);
+  return `${RECALL_PROMPT.slice(0, at)}${note.trim()}\n\n${format}`;
+}
+const squash = (s) => String(s || '').replace(/[\s"'“”‘’.…,!?~()]/g, '').toLowerCase();
+/** Whether a pick is sure enough for the mode. A missing answer counts as "mid", so a short reply still works. */
+function sureEnough(item, pick, latest) {
+  if (pick === 'sure' || pick === 'mix' || pick === 'high') {
+    const sure = String(item?.sure || 'mid').trim().toLowerCase();
+    return pick === 'high' ? sure === 'high' : sure !== 'low';
+  }
+  if (pick === 'basis') {
+    const quote = squash(item?.words);
+    return quote.length >= 2 && squash(latest).includes(quote);
+  }
+  return true;
+}
+
 /** Scenes that may be recalled: outside the window, minus the newest `expand` already shown in full. */
 function candidates(store, firstInside, expand = 2) {
   // OOC-only stretches are not memories to recall (S is loaded lazily: recall is loaded by scenes too).
@@ -73,7 +118,7 @@ function buildToc(list, chapters = [], keep = new Set(), maxChars = TOC_MAX_CHAR
 }
 
 /** recent: prepared messages just before the reply; userMessage: the new user turn, if any. */
-function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS } = {}) {
+function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS, pick = 'default' } = {}) {
   const latestText = latestUser(recent, userMessage).text;
   const direct = directHit(list, latestText);
   const keep = new Set([...semantic.map((x) => x.id), ...(direct ? [direct.id] : [])]);
@@ -95,7 +140,7 @@ function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], sem
   for (const m of before.slice(-4)) parts.push(`${m.speaker}: ${m.content.slice(-1200)}`);
   if (latest.text) parts.push('', `## 방금 들어온 메시지${latest.message?.speaker ? ` (${latest.message.speaker})` : ''}`, latest.text.slice(-1500));
   return [
-    { role: 'system', content: RECALL_PROMPT },
+    { role: 'system', content: recallPrompt(pick) },
     { role: 'user', content: parts.join('\n') },
   ];
 }
@@ -305,15 +350,21 @@ function withDirectHit(picks, hit) {
   return out.slice(0, MAX_RECALL);
 }
 
-function applyRecall(result, list, chapters = [], nowText = '', { tr = null } = {}) {
+function applyRecall(result, list, chapters = [], nowText = '', { tr = null, pick = 'default', latest = '' } = {}) {
   const ids = new Set(list.map((s) => s.id));
   const out = [];
+  let mids = 0;
   for (const item of Array.isArray(result?.recall) ? result.recall : []) {
+    if (!sureEnough(item, pick, latest)) continue;
+    // Likely picks past the allowance are left out (a missing answer counts as likely).
+    const likely = pick === 'mix' && String(item?.sure || 'mid').trim().toLowerCase() !== 'high';
+    if (likely && mids >= MIX_MIDS) continue;
     let id = String(item?.scene ?? item?.id ?? item ?? '').trim().toUpperCase().replace(/^(\d+)$/, 'S$1');
     // A chapter: the scene in it that shares the most rare words with the conversation now.
     const chapter = /^C\d+$/.test(id) && chapters.find((c) => c.id === id);
     if (chapter) id = bestIn(list.filter((s) => chapter.scenes.includes(s.id)), nowText, tr) || chapter.scenes.find((x) => ids.has(x)) || id;
     if (!ids.has(id) || out.some((x) => x.id === id)) continue;
+    if (likely) mids++;
     out.push({ id, why: typeof item?.why === 'string' ? item.why.slice(0, 120) : null });
     if (out.length >= MAX_RECALL) break;
   }
@@ -501,4 +552,4 @@ function renderNearEvents(store, semantic, picks, { max = 6, maxChars = 5000, tr
   return blocks.length ? `[뜻이 가까운 지난 사건]\n${blocks.join('\n')}` : '';
 }
 
-module.exports = { renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
+module.exports = { PICK_MODES, recallPrompt, sureEnough, renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };

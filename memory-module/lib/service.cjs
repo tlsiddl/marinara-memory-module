@@ -3233,6 +3233,8 @@ const recallDetail = () => RECALL_DETAILS[settings().recallDetail] || RECALL_DET
 /** How long the table of contents sent to the memory model may be ("목차 길이"), in characters. */
 const RECALL_TOCS = { normal: 50_000, medium: 30_000, short: 20_000 };
 const recallTocChars = () => RECALL_TOCS[settings().recallToc] || RECALL_TOCS.normal;
+/** How sure the memory model's picks must be (recall.cjs PICK_MODES). */
+const recallPick = () => (R.PICK_MODES.includes(settings().recallPick) ? settings().recallPick : 'default');
 /** Said again at the end: the last thing read before the story weighs the most. */
 function memoryFooter(style) {
   return (
@@ -4729,6 +4731,13 @@ async function routes(app) {
     saveSettings({ ...settings(), recallToc: length });
     recalls.clear();
     return { length };
+  }));
+  app.post('/settings/recall-pick', guard(async (req) => {
+    const pick = String(req.body?.pick || '').trim();
+    if (!R.PICK_MODES.includes(pick)) throw Error(`고르기는 ${R.PICK_MODES.join(', ')} 중 하나여야 합니다.`);
+    saveSettings({ ...settings(), recallPick: pick });
+    recalls.clear();
+    return { pick };
   }));
   app.post('/settings/routine', guard(async (req) => {
     if (typeof req.body?.on !== 'boolean') throw Error('최근 생활 기록 기본값은 on: true 또는 false로 보내 주세요.');
@@ -6350,10 +6359,10 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
       try {
         const model = await memoryModel();
         model.signal = AbortSignal.timeout(Math.max(1000, left()));
-        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars() }), { maxTokens: 600 });
+        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick() }), { maxTokens: 600 });
         const parsed = L.parseJsonObject(reply);
         if (!parsed) throw Error('기억 모델의 답을 읽지 못했습니다');
-        entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr });
+        entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr, pick: recallPick(), latest: R.latestUser(recent, userMessage).text });
       } catch (error) {
         entry.error = error?.name === 'TimeoutError' ? `${RECALL_TIMEOUT_MS / 1000}초 안에 회상이 끝나지 않아 빠른 방식으로 골랐습니다` : String(error?.message || error);
         entry.used = 'fast';
