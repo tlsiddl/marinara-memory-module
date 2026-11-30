@@ -1972,6 +1972,10 @@
           <option value="normal" ${!serverSettings?.recallToc || serverSettings?.recallToc === 'normal' ? 'selected' : ''}>보통 — 50,000자 (기본)</option>
           <option value="medium" ${serverSettings?.recallToc === 'medium' ? 'selected' : ''}>중간 — 30,000자</option>
           <option value="short" ${serverSettings?.recallToc === 'short' ? 'selected' : ''}>짧게 — 20,000자</option></select></label>
+        <label>떠올릴 장면 고르기<select id="setRecallPick">
+          <option value="default" ${!serverSettings?.recallPick || serverSettings?.recallPick === 'default' ? 'selected' : ''}>지금처럼 — 기억 모델이 고른 대로 (기본)</option>
+          <option value="mix" ${serverSettings?.recallPick === 'mix' ? 'selected' : ''}>섞기 — 확신하는 장면 모두와 그럴듯한 장면 2개까지</option>
+          <option value="high" ${serverSettings?.recallPick === 'high' ? 'selected' : ''}>확신하는 장면만 (더 적게)</option></select></label>
         <label>지난 이야기 흐름 길이 (챕터와 '꼭 기억할 세부 사항')<select id="setChapterLength">
           <option value="short" ${serverSettings?.chapterLength === 'short' ? 'selected' : ''}>짧게 — 2,000자 (약 1,000토큰)</option>
           <option value="normal" ${!serverSettings?.chapterLength || serverSettings?.chapterLength === 'normal' ? 'selected' : ''}>보통 — 4,000자 (약 2,000토큰, 기본)</option>
@@ -3390,6 +3394,7 @@
         const amount = root.querySelector('#setRecallAmount')?.value;
         const detail = root.querySelector('#setRecallDetail')?.value;
         const toc = root.querySelector('#setRecallToc')?.value;
+        const pick = root.querySelector('#setRecallPick')?.value;
         const length = root.querySelector('#setChapterLength')?.value;
         const style = root.querySelector('#setRecallStyle')?.value;
         const attribution = root.querySelector('#setAttributionCheck')?.value;
@@ -3401,6 +3406,7 @@
         if (amount && amount !== (serverSettings?.recallAmount || 'normal')) changes.push(['/settings/recall-amount', { amount }]);
         if (detail && detail !== (serverSettings?.recallDetail || 'full')) changes.push(['/settings/recall-detail', { detail }]);
         if (toc && toc !== (serverSettings?.recallToc || 'normal')) changes.push(['/settings/recall-toc', { length: toc }]);
+        if (pick && pick !== (serverSettings?.recallPick || 'default')) changes.push(['/settings/recall-pick', { pick }]);
         if (length && length !== (serverSettings?.chapterLength || 'normal')) changes.push(['/settings/chapter-length', { length }]);
         if (style && style !== (serverSettings?.recallStyle || 'natural')) changes.push(['/settings/recall-style', { style }]);
         if (attribution && attribution !== (serverSettings?.attributionCheck || 'default')) changes.push(['/settings/attribution-check', { mode: attribution }]);
