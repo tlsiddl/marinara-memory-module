@@ -3219,6 +3219,20 @@ const RECALL_AMOUNTS = {
   more: { scenes: 6, sceneChars: 16000, near: 6, raw: 2 },
 };
 
+/**
+ * How the recalled memory is told ("회상 자세함"). full: every scene in full, as before. split: the first `detailed`
+ * scenes in full, the rest as a summary with their two main events; overview scenes before the newest five as one
+ * sentence; at most `near` close events. lean: the same with one close event and no rare-word scene.
+ */
+const RECALL_DETAILS = {
+  full: {},
+  split: { detailed: 2, briefOverview: 5, near: 2 },
+  lean: { detailed: 2, briefOverview: 5, near: 1, noDirect: true },
+};
+const recallDetail = () => RECALL_DETAILS[settings().recallDetail] || RECALL_DETAILS.full;
+/** How long the table of contents sent to the memory model may be ("목차 길이"), in characters. */
+const RECALL_TOCS = { normal: 50_000, medium: 30_000, short: 20_000 };
+const recallTocChars = () => RECALL_TOCS[settings().recallToc] || RECALL_TOCS.normal;
 /** Said again at the end: the last thing read before the story weighs the most. */
 function memoryFooter(style) {
   return (
@@ -4020,6 +4034,7 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
       const pinPicks = R.candidates(scenes, firstInside).filter((s) => prefs.pinned.has(s.id) && !hidden.has(s.id)).map((s) => ({ id: s.id, why: '고정', pinned: true }));
       basePicks = [...pinPicks, ...basePicks.filter((p) => !hidden.has(p.id) && !prefs.excluded.has(p.id) && !(p.follow && (hidden.has(p.from) || prefs.excluded.has(p.from))) && !pinPicks.some((x) => x.id === p.id))];
     }
+    const detail = recallDetail();
     const picks = R.shownPicks(basePicks, amount.scenes);
     // The story so far keeps up to its usual size, but never more than half of what is left (a little more when
     // the user asked for a longer story flow).
@@ -4033,7 +4048,7 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const leftOutFacts = [...prefs.excluded].filter((id) => id[0] === 'F');
     if (leftOutFacts.length) hideFacts = new Set([...(hideFacts || []), ...leftOutFacts]);
     if (trace) trace.over = { scenes: [], chapters: [], facts: [] };
-    const overview = S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null });
+    const overview = S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, brief: detail.briefOverview || 0, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null });
     if (overview) {
       lead.push(overview);
       room -= overview.length + 2;
@@ -4042,13 +4057,14 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const sceneAt = (n) => scenes.scenes.find((s) => s.start <= n && n <= s.end)?.id || null;
     const after = (scene) => [...(ledger ? L.afterLines(ledger, scene, sceneAt) : []), ...S.lineNowFor(scenes, scene)];
     linesText = S.linesBlock(scenes, { also: picks.map((p) => p.id) });
-    const recalled = room > 500 ? R.renderRecalled(scenes, picks, { maxChars: Math.min(amount.sceneChars, room), npc, after, trace: trace ? (trace.recalled = []) : null }) : '';
+    const recalled = room > 500 ? R.renderRecalled(scenes, picks, { maxChars: Math.min(amount.sceneChars, room), npc, after, detailed: detail.detailed ?? Infinity, trace: trace ? (trace.recalled = []) : null }) : '';
     if (recalled) {
       story.push(recalled);
       room -= recalled.length + 2;
     }
     const nearList = prefs.any ? (recall?.semantic || []).filter((x) => !hidden.has(x.id) && !prefs.excluded.has(x.id)) : recall?.semantic || [];
-    const near = amount.near && room > 500 ? R.renderNearEvents(scenes, nearList, picks, { max: amount.near, maxChars: Math.min(5000, room), after, trace: trace ? (trace.near = []) : null }) : '';
+    const nearMax = Math.min(amount.near, detail.near ?? Infinity);
+    const near = nearMax && room > 500 ? R.renderNearEvents(scenes, nearList, picks, { max: nearMax, maxChars: Math.min(5000, room), after, trace: trace ? (trace.near = []) : null }) : '';
     if (near) {
       story.push(near);
       room -= near.length + 2;
@@ -4699,6 +4715,20 @@ async function routes(app) {
     if (!RECALL_AMOUNTS[amount]) throw Error('회상 양은 less, normal, more 중 하나여야 합니다.');
     saveSettings({ ...settings(), recallAmount: amount });
     return { amount };
+  }));
+  app.post('/settings/recall-detail', guard(async (req) => {
+    const detail = String(req.body?.detail || '').trim();
+    if (!Object.hasOwn(RECALL_DETAILS, detail)) throw Error('회상 자세함은 full, split, lean 중 하나여야 합니다.');
+    saveSettings({ ...settings(), recallDetail: detail });
+    recalls.clear();
+    return { detail };
+  }));
+  app.post('/settings/recall-toc', guard(async (req) => {
+    const length = String(req.body?.length || '').trim();
+    if (!Object.hasOwn(RECALL_TOCS, length)) throw Error('목차 길이는 normal, medium, short 중 하나여야 합니다.');
+    saveSettings({ ...settings(), recallToc: length });
+    recalls.clear();
+    return { length };
   }));
   app.post('/settings/routine', guard(async (req) => {
     if (typeof req.body?.on !== 'boolean') throw Error('최근 생활 기록 기본값은 on: true 또는 false로 보내 주세요.');
@@ -6320,7 +6350,7 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
       try {
         const model = await memoryModel();
         model.signal = AbortSignal.timeout(Math.max(1000, left()));
-        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || []), { maxTokens: 600 });
+        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars() }), { maxTokens: 600 });
         const parsed = L.parseJsonObject(reply);
         if (!parsed) throw Error('기억 모델의 답을 읽지 못했습니다');
         entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr });
@@ -6329,7 +6359,12 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
         entry.used = 'fast';
       }
     }
-    if (entry.used === 'fast') entry.picks = R.fastRecall(list, ledger, recent, userMessage, { tr });
+    if (entry.used === 'fast') {
+      // The model's pick failed or ran out of time: the scenes closest in meaning say more about this message than
+      // words shared with the last replies. Without them (no embedding), the word pick stands in as before.
+      const close = mode === 'model' ? R.fallbackPicks(entry.semantic) : [];
+      entry.picks = close.length ? close : R.fastRecall(list, ledger, recent, userMessage, { tr });
+    }
     // The closest scene in meaning, when it clearly stands out, fills a free place (it never pushes out a pick).
     const strong = (entry.semantic || []).find((x) => x.strong && !entry.picks.some((p) => p.id === x.id));
     if (strong && entry.picks.length < R.MAX_PICKS) entry.picks.push({ id: strong.id, why: '뜻이 가까움(임베딩)' });
@@ -6341,7 +6376,7 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
     }
     // The chat's everyday words (word endings, a name said every turn) are no reason for either of these.
     const common = chatCommonWords(chatId, view);
-    const wordHit = R.directHit(list, latest, { tr, common });
+    const wordHit = recallDetail().noDirect ? null : R.directHit(list, latest, { tr, common });
     if (wordHit && entry.picks.length < R.MAX_PICKS && !entry.picks.some((p) => p.id === wordHit.id)) entry.picks.push({ id: wordHit.id, why: `방금 메시지의 낱말(${wordHit.hits.slice(0, 3).join(', ')})이 이 장면에 있음` });
     // Lines from old messages (outside the window) that the newest message names, for details a summary dropped.
     entry.raw = R.rawHits(view.filter((m) => !m.ooc && firstInside != null && m.number < firstInside), latest, { common });

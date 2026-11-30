@@ -50,7 +50,7 @@ function tocLine(scene, short = false) {
  * The table of contents: scenes in order, old ones under their chapter's heading. A long story first shrinks
  * the oldest scene lines to titles, then leaves only the chapter headings for the oldest chapters.
  */
-function buildToc(list, chapters = [], keep = new Set()) {
+function buildToc(list, chapters = [], keep = new Set(), maxChars = TOC_MAX_CHARS) {
   const chapterOf = new Map();
   for (const c of chapters) for (const id of c.scenes) chapterOf.set(id, c);
   const rows = [];
@@ -66,18 +66,18 @@ function buildToc(list, chapters = [], keep = new Set()) {
   // Oldest first: drop the event lines (keep the summary), then keep only the title, then leave just the chapter
   // heading. Scenes the meaning search or a rare word pointed at keep their whole line.
   const shrinkable = (r) => r.scene && !keep.has(r.scene.id);
-  for (let i = 0; size() > TOC_MAX_CHARS && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, 'summary');
-  for (let i = 0; size() > TOC_MAX_CHARS && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, true);
-  for (let i = 0; size() > TOC_MAX_CHARS && i < rows.length; i++) if (shrinkable(rows[i]) && rows[i].chapter) rows[i].hidden = true;
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, 'summary');
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, true);
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i]) && rows[i].chapter) rows[i].hidden = true;
   return rows.filter((r) => !r.hidden).map((r) => r.text).join('\n');
 }
 
 /** recent: prepared messages just before the reply; userMessage: the new user turn, if any. */
-function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = []) {
+function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS } = {}) {
   const latestText = latestUser(recent, userMessage).text;
   const direct = directHit(list, latestText);
   const keep = new Set([...semantic.map((x) => x.id), ...(direct ? [direct.id] : [])]);
-  const parts = ['## 지난 장면 목차', buildToc(list, chapters, keep)];
+  const parts = ['## 지난 장면 목차', buildToc(list, chapters, keep, tocChars)];
   if (semantic.length) {
     const titles = new Map(list.map((s) => [s.id, s.title]));
     const byId = new Map(list.map((s) => [s.id, s]));
@@ -391,6 +391,11 @@ function fastRecall(list, ledger, recent, userMessage, { tr = null } = {}) {
     .map((x) => ({ id: x.scene.id, why: null }));
 }
 
+/** When the model's pick fails or runs out of time: the scenes closest in meaning stand in for it. */
+function fallbackPicks(semantic, max = 3) {
+  return (semantic || []).slice(0, max).map((x) => ({ id: x.id, why: '뜻이 가까움(임베딩)' }));
+}
+
 /* ---------- rendering ---------- */
 
 /**
@@ -437,11 +442,19 @@ function shownPicks(picks, max) {
   return out;
 }
 
+/** A recalled scene told briefly: its summary and its two main events (no quotes). */
+function renderBrief(scene) {
+  const where = [scene.time, scene.place].filter(Boolean).join(' · ');
+  const events = scene.events.filter((e) => e.importance !== 'minor');
+  const main = [...events.filter((e) => e.importance === 'critical'), ...events.filter((e) => e.importance !== 'critical')].slice(0, 2);
+  return [`- ${where ? `${where} — ` : ''}${scene.title}: ${scene.summary}`, ...main.map((e) => `- ${e.text}`)].join('\n');
+}
+
 /**
  * after(scene): lines on how what began in that scene went on ("→ 그 뒤: …"), so an old scene is not read as now.
  * The chapter it falls in is named, so the reply model can place it in the story so far.
  */
-function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null } = {}) {
+function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null, detailed = Infinity } = {}) {
   const blocks = [];
   let used = 0;
   for (const pick of picks) {
@@ -450,7 +463,8 @@ function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = n
     const scene = store.scenes[index];
     const chapter = (store.chapters || []).find((c) => !c.stale && c.scenes.includes(scene.id));
     const later = typeof after === 'function' ? after(scene) : [];
-    const body = [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...later].join('\n');
+    const brief = blocks.length >= detailed && !pick.pinned;
+    const body = brief ? renderBrief(scene) : [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...later].join('\n');
     const where = chapter ? `(${chapter.id} 시기)\n` : '';
     const block = pick.follow ? `(${pick.from}에 이어진 장면)\n${where}${body}` : `${where}${body}`;
     if (used + block.length > maxChars) break;
@@ -487,4 +501,4 @@ function renderNearEvents(store, semantic, picks, { max = 6, maxChars = 5000, tr
   return blocks.length ? `[뜻이 가까운 지난 사건]\n${blocks.join('\n')}` : '';
 }
 
-module.exports = { stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
+module.exports = { renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };

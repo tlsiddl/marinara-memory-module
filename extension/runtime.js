@@ -1964,6 +1964,14 @@
           <option value="less" ${serverSettings?.recallAmount === 'less' ? 'selected' : ''}>적게 — 장면 2개, 원문 1곳 (기억을 늘어놓는 느낌이 들 때)</option>
           <option value="normal" ${!serverSettings?.recallAmount || serverSettings?.recallAmount === 'normal' ? 'selected' : ''}>보통 — 장면 4개, 가까운 사건 3개, 원문 2곳</option>
           <option value="more" ${serverSettings?.recallAmount === 'more' ? 'selected' : ''}>많이 — 장면 6개, 가까운 사건 6개, 원문 2곳</option></select></label>
+        <label>회상 자세함<select id="setRecallDetail">
+          <option value="full" ${!serverSettings?.recallDetail || serverSettings?.recallDetail === 'full' ? 'selected' : ''}>모두 자세히 (기본)</option>
+          <option value="split" ${serverSettings?.recallDetail === 'split' ? 'selected' : ''}>A 나눠서 — 앞 장면 2개만 자세히, 가까운 사건 2개</option>
+          <option value="lean" ${serverSettings?.recallDetail === 'lean' ? 'selected' : ''}>B 더 적게 — A에서 가까운 사건 1개, 낱말 적중 끔</option></select></label>
+        <label>기억 모델이 보는 목차 길이<select id="setRecallToc">
+          <option value="normal" ${!serverSettings?.recallToc || serverSettings?.recallToc === 'normal' ? 'selected' : ''}>보통 — 50,000자 (기본)</option>
+          <option value="medium" ${serverSettings?.recallToc === 'medium' ? 'selected' : ''}>중간 — 30,000자</option>
+          <option value="short" ${serverSettings?.recallToc === 'short' ? 'selected' : ''}>짧게 — 20,000자</option></select></label>
         <label>지난 이야기 흐름 길이 (챕터와 '꼭 기억할 세부 사항')<select id="setChapterLength">
           <option value="short" ${serverSettings?.chapterLength === 'short' ? 'selected' : ''}>짧게 — 2,000자 (약 1,000토큰)</option>
           <option value="normal" ${!serverSettings?.chapterLength || serverSettings?.chapterLength === 'normal' ? 'selected' : ''}>보통 — 4,000자 (약 2,000토큰, 기본)</option>
@@ -3380,6 +3388,8 @@
         const connection = root.querySelector('#setConnection')?.value;
         const recall = root.querySelector('#setRecall')?.value;
         const amount = root.querySelector('#setRecallAmount')?.value;
+        const detail = root.querySelector('#setRecallDetail')?.value;
+        const toc = root.querySelector('#setRecallToc')?.value;
         const length = root.querySelector('#setChapterLength')?.value;
         const style = root.querySelector('#setRecallStyle')?.value;
         const attribution = root.querySelector('#setAttributionCheck')?.value;
@@ -3389,6 +3399,8 @@
         if (connection && connection !== (serverSettings?.connection || '')) changes.push(['/settings', { connection }]);
         if (recall && recall !== (serverSettings?.recall || 'model')) changes.push(['/settings/recall', { mode: recall }]);
         if (amount && amount !== (serverSettings?.recallAmount || 'normal')) changes.push(['/settings/recall-amount', { amount }]);
+        if (detail && detail !== (serverSettings?.recallDetail || 'full')) changes.push(['/settings/recall-detail', { detail }]);
+        if (toc && toc !== (serverSettings?.recallToc || 'normal')) changes.push(['/settings/recall-toc', { length: toc }]);
         if (length && length !== (serverSettings?.chapterLength || 'normal')) changes.push(['/settings/chapter-length', { length }]);
         if (style && style !== (serverSettings?.recallStyle || 'natural')) changes.push(['/settings/recall-style', { style }]);
         if (attribution && attribution !== (serverSettings?.attributionCheck || 'default')) changes.push(['/settings/attribution-check', { mode: attribution }]);

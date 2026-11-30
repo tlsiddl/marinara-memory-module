@@ -4032,7 +4032,7 @@ function applyFactMerge(store, about, facts, result, now = new Date().toISOStrin
  * The memory text for scenes that have left the context window (start before `firstInside`).
  * All of them get a one-line summary (newest `maxSummaries`); the newest `expand` get events and recollections.
  */
-function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, expand = 2, maxFacts = 70, factChars = 4500, chapterChars = 4000, query = '', today = null, npc = false, present = [], hideFacts = null, skipScenes = null, skipChapters = null, pin = null, trace = null } = {}) {
+function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, expand = 2, maxFacts = 70, factChars = 4500, chapterChars = 4000, query = '', today = null, npc = false, present = [], hideFacts = null, skipScenes = null, skipChapters = null, pin = null, trace = null, brief = 0 } = {}) {
   // Scenes already folded into a chapter are told by the chapter.
   // (a chapter waiting to be summarized again after a hand edit does not count: its scenes speak for themselves)
   const chaptered = new Set((store.chapters || []).filter((c) => !c.stale).flatMap((c) => c.scenes));
@@ -4046,7 +4046,9 @@ function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, 
     const shown = outside.slice(-maxSummaries);
     const offset = outside.length - shown.length;
     const cast = castOf(store);
-    const blocks = shown.map((s, i) => `${sceneHead(s, offset + i, i ? shown[i - 1] : null)}: ${s.summary}${memoryNote(s, cast)}`);
+    // `brief`: only the newest so many scenes keep their whole summary; older ones are told in one sentence.
+    const tell = (s, i) => (brief && i < shown.length - brief ? (s.summary.match(/^[^.!?。]*[.!?。]/) || [s.summary])[0] : s.summary);
+    const blocks = shown.map((s, i) => `${sceneHead(s, offset + i, i ? shown[i - 1] : null)}: ${tell(s, i)}${memoryNote(s, cast)}`);
     const blockIds = shown.map((s) => s.id);
     let used = blocks.join('\n').length;
     // Expand the newest scenes first, as long as the budget holds.
