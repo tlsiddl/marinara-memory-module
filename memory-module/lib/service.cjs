@@ -3233,6 +3233,12 @@ const recallDetail = () => RECALL_DETAILS[settings().recallDetail] || RECALL_DET
 /** How long the table of contents sent to the memory model may be ("목차 길이"), in characters. */
 const RECALL_TOCS = { normal: 50_000, medium: 30_000, short: 20_000 };
 const recallTocChars = () => RECALL_TOCS[settings().recallToc] || RECALL_TOCS.normal;
+/** Whether the memory model writes why it picked each scene. Off: a shorter, quicker answer (the recall test still asks). */
+const recallReason = () => settings().recallReason !== false;
+/** 가까운 지난 일이 없으면 회상 건너뛰기 (off unless the user turned it on). */
+const recallSkip = () => settings().recallSkip === true;
+/** 뜻 찾기와 함께 고른 장면만 (off unless the user turned it on; only for picks that say how sure they are). */
+const recallAgree = () => settings().recallAgree === true && ['mix', 'sure'].includes(recallPick());
 /** How sure the memory model's picks must be (recall.cjs PICK_MODES). */
 const recallPick = () => (R.PICK_MODES.includes(settings().recallPick) ? settings().recallPick : 'default');
 /** Said again at the end: the last thing read before the story weighs the most. */
@@ -4164,7 +4170,7 @@ function recallReport(chatId) {
       if (direct) reasons.push({ kind: 'keyword', terms: direct.slice(0, 3) });
       if (pointed) reasons.push({ kind: 'pointed' });
       if (near) reasons.push({ kind: 'meaning', score: round(near.score) });
-      if (!special && recall?.used === 'model') reasons.push({ kind: 'model', why: pick.why || null });
+      if (!special && recall?.used === 'model') reasons.push({ kind: 'model', why: pick.why || null, sure: pick.sure || null });
       else if (!special && !direct && !pointed && !near) reasons.push({ kind: 'keyword', terms: [] });
       reasons.push(...presentIn(scene));
     }
@@ -4439,7 +4445,7 @@ async function routes(app) {
     const plain = R.candidates(store, firstInside);
     const list = recallCandidates(chatId, store, firstInside);
     const view = settled(await chatMessages(chatId));
-    const entry = await computeRecall(chatId, store, view, text, { mode, firstInside, list });
+    const entry = await computeRecall(chatId, store, view, text, { mode, firstInside, list, reasons: true });
     const title = (id) => store.scenes.find((x) => x.id === id)?.title || null;
     const ids = new Set(plain.map((x) => x.id));
     // Scenes the model still reads as they are, or shown in full anyway: they are not recalled, and need not be.
@@ -4739,6 +4745,20 @@ async function routes(app) {
     recalls.clear();
     return { pick };
   }));
+  app.post('/settings/recall-reason', guard(async (req) => {
+    if (typeof req.body?.on !== 'boolean') throw Error('고른 이유 받기는 on: true 또는 false로 보내 주세요.');
+    saveSettings({ ...settings(), recallReason: req.body.on });
+    recalls.clear();
+    return { on: req.body.on };
+  }));
+  for (const [name, key] of [['recall-skip', 'recallSkip'], ['recall-agree', 'recallAgree']]) {
+    app.post(`/settings/${name}`, guard(async (req) => {
+      if (typeof req.body?.on !== 'boolean') throw Error('on: true 또는 false로 보내 주세요.');
+      saveSettings({ ...settings(), [key]: req.body.on });
+      recalls.clear();
+      return { on: req.body.on };
+    }));
+  }
   app.post('/settings/routine', guard(async (req) => {
     if (typeof req.body?.on !== 'boolean') throw Error('최근 생활 기록 기본값은 on: true 또는 false로 보내 주세요.');
     saveSettings({ ...settings(), routine: req.body.on });
@@ -6303,7 +6323,7 @@ async function recallBeforeReply(chatId, view, userMessage) {
   const entry = await computeRecall(chatId, store, view, userMessage, { mode, firstInside, list });
   entry.key = key;
   recalls.set(chatId, entry);
-  if (entry.picks.length || entry.error) log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.error ? `; ${entry.error}` : ''}`);
+  if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.error ? `; ${entry.error}` : ''}`);
 }
 
 /**
@@ -6321,12 +6341,13 @@ function chatCommonWords(chatId, view) {
 }
 
 /** The recall itself: which old scenes come up for this turn, and why. Used before a reply and by the test. */
-async function computeRecall(chatId, store, view, userMessage, { mode, firstInside, list }) {
+async function computeRecall(chatId, store, view, userMessage, { mode, firstInside, list, reasons = false }) {
   const recent = view.slice(-6);
   const entry = { mode, picks: [], ms: 0, at: new Date().toISOString(), error: null, used: mode };
   const started = Date.now();
   const left = () => RECALL_TIMEOUT_MS - (Date.now() - started);
   let queries = null;
+  let ranking = null; // every candidate scene by meaning, closest first
   if (list.length) {
     const ledger = ledgerForReply(chatId);
     // Memory written in English is also searched through its Korean (the library's translation cache, no model call),
@@ -6339,7 +6360,8 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
       try {
         const texts = V.queryTexts(recent, userMessage);
         queries = await embedTexts(texts, 'query', AbortSignal.timeout(Math.min(QUERY_TIMEOUT_MS, left())));
-        entry.semantic = V.nearest(index, queries, list, 6);
+        ranking = V.nearest(index, queries, list, list.length);
+        entry.semantic = ranking.slice(0, 6);
         // A sentence that points back ("하준이 얘기했듯…", "그때 말했잖아") gets the scene closest to it on its own.
         entry.pointed = [];
         texts.forEach((t, i) => {
@@ -6352,17 +6374,22 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
         entry.semanticError = String(error?.message || error);
       }
     }
-    if (mode === 'model' && left() < RECALL_MIN_MODEL_MS) {
+    // Nothing old is close to this message: the model is not asked, and only what the message points at itself comes in.
+    if (mode === 'model' && recallSkip() && R.unrelatedTurn(ranking?.[0]?.score, index?.model)) {
+      entry.used = 'skip';
+      entry.semantic = [];
+    } else if (mode === 'model' && left() < RECALL_MIN_MODEL_MS) {
       entry.error = `뜻 찾기가 오래 걸려 이번에는 빠른 방식으로 골랐습니다`;
       entry.used = 'fast';
     } else if (mode === 'model') {
       try {
         const model = await memoryModel();
         model.signal = AbortSignal.timeout(Math.max(1000, left()));
-        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick() }), { maxTokens: 600 });
+        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick(), why: reasons || recallReason() }), { maxTokens: 600 });
         const parsed = L.parseJsonObject(reply);
         if (!parsed) throw Error('기억 모델의 답을 읽지 못했습니다');
         entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr, pick: recallPick(), latest: R.latestUser(recent, userMessage).text });
+        if (recallAgree()) entry.picks = R.agreeingPicks(entry.picks, ranking);
       } catch (error) {
         entry.error = error?.name === 'TimeoutError' ? `${RECALL_TIMEOUT_MS / 1000}초 안에 회상이 끝나지 않아 빠른 방식으로 골랐습니다` : String(error?.message || error);
         entry.used = 'fast';

@@ -114,7 +114,7 @@ function label(r) {
     case 'thread-open': return '끝나지 않은 일';
     case 'chapter': return '지난 이야기 흐름';
     case 'selected': return '직접 선택한 기억';
-    case 'model': return '기억 모델이 고름';
+    case 'model': return `기억 모델이 고름${r.sure === 'high' ? ' · 확신함' : r.sure === 'mid' ? ' · 그럴듯함' : ''}`;
     case 'follow': return `${r.from || ''}에 이어진 일`.trim();
     case 'pointed': return '예전 일을 가리키는 말';
     case 'fact': return '알게 된 사실';

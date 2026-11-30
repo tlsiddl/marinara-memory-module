@@ -50,13 +50,15 @@ const PICK_FORMATS = {
   basis: '출력 형식: {"recall":[{"scene":"S12","words":"방금 메시지의 말 그대로","why":"짧은 이유"}]}',
 };
 /** The recall instructions for a pick mode: the note goes before the output format, and the format shows what to add. */
-function recallPrompt(pick = 'default') {
+function recallPrompt(pick = 'default', { why = true } = {}) {
   const kind = pick === 'high' || pick === 'mix' ? 'sure' : pick;
   const note = PICK_NOTES[kind];
-  if (!note) return RECALL_PROMPT;
+  // Asking for the reason makes the answer about four times longer, and the pick that much slower.
+  const short = (text) => (why ? text : text.replace(/,"why":"짧은 이유"/, ''));
+  if (!note) return short(RECALL_PROMPT);
   const at = RECALL_PROMPT.indexOf('출력 형식:');
   const format = PICK_FORMATS[kind] || RECALL_PROMPT.slice(at);
-  return `${RECALL_PROMPT.slice(0, at)}${note.trim()}\n\n${format}`;
+  return short(`${RECALL_PROMPT.slice(0, at)}${note.trim()}\n\n${format}`);
 }
 const squash = (s) => String(s || '').replace(/[\s"'“”‘’.…,!?~()]/g, '').toLowerCase();
 /** Whether a pick is sure enough for the mode. A missing answer counts as "mid", so a short reply still works. */
@@ -118,7 +120,7 @@ function buildToc(list, chapters = [], keep = new Set(), maxChars = TOC_MAX_CHAR
 }
 
 /** recent: prepared messages just before the reply; userMessage: the new user turn, if any. */
-function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS, pick = 'default' } = {}) {
+function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS, pick = 'default', why = true } = {}) {
   const latestText = latestUser(recent, userMessage).text;
   const direct = directHit(list, latestText);
   const keep = new Set([...semantic.map((x) => x.id), ...(direct ? [direct.id] : [])]);
@@ -140,7 +142,7 @@ function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], sem
   for (const m of before.slice(-4)) parts.push(`${m.speaker}: ${m.content.slice(-1200)}`);
   if (latest.text) parts.push('', `## 방금 들어온 메시지${latest.message?.speaker ? ` (${latest.message.speaker})` : ''}`, latest.text.slice(-1500));
   return [
-    { role: 'system', content: recallPrompt(pick) },
+    { role: 'system', content: recallPrompt(pick, { why }) },
     { role: 'user', content: parts.join('\n') },
   ];
 }
@@ -365,7 +367,8 @@ function applyRecall(result, list, chapters = [], nowText = '', { tr = null, pic
     if (chapter) id = bestIn(list.filter((s) => chapter.scenes.includes(s.id)), nowText, tr) || chapter.scenes.find((x) => ids.has(x)) || id;
     if (!ids.has(id) || out.some((x) => x.id === id)) continue;
     if (likely) mids++;
-    out.push({ id, why: typeof item?.why === 'string' ? item.why.slice(0, 120) : null });
+    const sure = /^(high|mid|low)$/.test(String(item?.sure || '').trim().toLowerCase()) ? String(item.sure).trim().toLowerCase() : null;
+    out.push({ id, why: typeof item?.why === 'string' ? item.why.slice(0, 120) : null, ...(sure ? { sure } : {}) });
     if (out.length >= MAX_RECALL) break;
   }
   return out;
@@ -445,6 +448,25 @@ function fastRecall(list, ledger, recent, userMessage, { tr = null } = {}) {
 /** When the model's pick fails or runs out of time: the scenes closest in meaning stand in for it. */
 function fallbackPicks(semantic, max = 3) {
   return (semantic || []).slice(0, max).map((x) => ({ id: x.id, why: '뜻이 가까움(임베딩)' }));
+}
+
+/**
+ * A turn that nothing old has to do with (LTM's unrelated-recall gate): even the closest scene is far from the message.
+ * The cut is a similarity score, and its scale differs by embedding model, so it holds only for the model it was
+ * measured on (Qwen3-Embedding-8B). With no score there is nothing to go by, and the recall runs as before.
+ */
+const UNRELATED_MAX = 0.48;
+const UNRELATED_MODEL = /qwen3-embedding-8b/i;
+function unrelatedTurn(top, model) {
+  return typeof top === 'number' && UNRELATED_MODEL.test(String(model || '')) && top < UNRELATED_MAX;
+}
+
+/** Picks the model is only likely about stay when the meaning search also puts them among its first `max`; sure ones stay. */
+const AGREE_RANK = 25;
+function agreeingPicks(picks, ranking, max = AGREE_RANK) {
+  if (!ranking?.length) return picks;
+  const near = new Set(ranking.slice(0, max).map((x) => x.id));
+  return picks.filter((p) => p.sure === 'high' || near.has(p.id));
 }
 
 /* ---------- rendering ---------- */
@@ -552,4 +574,4 @@ function renderNearEvents(store, semantic, picks, { max = 6, maxChars = 5000, tr
   return blocks.length ? `[뜻이 가까운 지난 사건]\n${blocks.join('\n')}` : '';
 }
 
-module.exports = { PICK_MODES, recallPrompt, sureEnough, renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
+module.exports = { unrelatedTurn, agreeingPicks, UNRELATED_MAX, AGREE_RANK, PICK_MODES, recallPrompt, sureEnough, renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
