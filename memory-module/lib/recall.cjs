@@ -495,11 +495,21 @@ function withFollowUps(store, picks, list) {
       taken.add(id);
       out.push({ id, why: `${scene.id}에 이어진 일`, follow: true, from: scene.id });
     }
+    // The scene right after it, told briefly: a scene that ends on a request or a plan ("tie it crooked") was recalled
+    // without what came of it ("she tied it straight"), and the reply wrote the request as what happened.
+    const next = store.scenes[store.scenes.indexOf(scene) + 1];
+    if (next && !taken.has(next.id) && allowed.has(next.id)) {
+      taken.add(next.id);
+      out.push({ id: next.id, why: `${scene.id} 바로 다음 장면`, follow: true, from: scene.id, next: true });
+    }
   }
   return out;
 }
 
-/** Picks as shown: up to `max` chosen scenes, each followed by its follow-ups (at most half as many in all). */
+/**
+ * Picks as shown: up to `max` chosen scenes, each followed by its follow-ups (at most half as many in all). The scene
+ * right after a chosen one is told briefly and does not count against that allowance.
+ */
 function shownPicks(picks, max) {
   const main = picks.filter((p) => !p.follow).slice(0, max);
   const ids = new Set(main.map((p) => p.id));
@@ -508,8 +518,8 @@ function shownPicks(picks, max) {
   for (const p of main) {
     out.push(p);
     for (const f of picks.filter((x) => x.follow && x.from === p.id && ids.has(x.from))) {
-      if (room-- <= 0) break;
-      out.push(f);
+      if (f.next) out.push(f);
+      else if (room-- > 0) out.push(f);
     }
   }
   return out;
@@ -536,10 +546,11 @@ function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = n
     const scene = store.scenes[index];
     const chapter = (store.chapters || []).find((c) => !c.stale && c.scenes.includes(scene.id));
     const later = typeof after === 'function' ? after(scene) : [];
-    const brief = blocks.length >= detailed && !pick.pinned;
+    const brief = pick.next || (blocks.length >= detailed && !pick.pinned);
     const body = brief ? renderBrief(scene) : [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...later].join('\n');
     const where = chapter ? `(${chapter.id} 시기)\n` : '';
-    const block = pick.follow ? `(${pick.from}에 이어진 장면)\n${where}${body}` : `${where}${body}`;
+    const head = pick.next ? `(${pick.from} 바로 다음 장면: 그 뒤 실제로 일어난 일)` : `(${pick.from}에 이어진 장면)`;
+    const block = pick.follow ? `${head}\n${where}${body}` : `${where}${body}`;
     if (used + block.length > maxChars) break;
     blocks.push(block);
     trace?.push(pick);

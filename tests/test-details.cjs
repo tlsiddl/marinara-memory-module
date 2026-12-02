@@ -90,8 +90,30 @@ test('a recalled scene brings the scene where its reason came out, right after i
   assert.equal(picks[1].follow, true);
   assert.deepEqual(R.shownPicks(picks, 1).map((p) => p.id), ['S1', 'S3'], 'a follow-up does not take a chosen scene\'s place');
   assert.match(R.renderRecalled(store, R.shownPicks(picks, 1)), /\(S1에 이어진 장면\)/);
-  // Only scenes outside what the reply model already sees.
-  assert.deepEqual(R.withFollowUps(store, [{ id: 'S1' }], store.scenes.slice(0, 2)).map((p) => p.id), ['S1']);
+  // Only scenes outside what the reply model already sees (S3 is not; S2, the scene right after, is).
+  assert.deepEqual(R.withFollowUps(store, [{ id: 'S1' }], store.scenes.slice(0, 2)).map((p) => p.id), ['S1', 'S2']);
+});
+
+test('a recalled scene brings the scene right after it, briefly, so a request comes with what came of it', () => {
+  const store = S.emptyStore();
+  const ev = (text) => ({ text, importance: 'major', quotes: [] });
+  store.scenes = [
+    { id: 'S1', start: 1, end: 2, messages: [], title: '부탁', summary: '도윤이 머리를 짧게 잘라 달라고 함.', events: [ev('도윤이 짧게 잘라 달라고 함.')], recollections: [] },
+    { id: 'S2', start: 3, end: 4, messages: [], title: '긴 머리', summary: '서아가 일부러 길게 남김.', events: [ev('서아가 머리를 길게 남김.'), ev('우산을 물음.'), ev('우산을 챙김.')], recollections: [] },
+    { id: 'S3', start: 5, end: 6, messages: [], title: '고백', summary: '이유를 말함.', events: [], recollections: [], later: [{ what: '이유', in: 'S1' }] },
+    { id: 'S4', start: 7, end: 8, messages: [], title: '다음', summary: '출발.', events: [], recollections: [] },
+  ];
+  const picks = R.withFollowUps(store, [{ id: 'S1', why: '모델' }], store.scenes);
+  assert.deepEqual(picks.map((p) => [p.id, !!p.next]), [['S1', false], ['S2', true]]);
+  // It does not use up the allowance of other follow-ups, and a scene already chosen is not repeated.
+  assert.deepEqual(R.shownPicks(R.withFollowUps(store, [{ id: 'S3' }, { id: 'S1' }], store.scenes), 2).map((p) => p.id), ['S3', 'S4', 'S1', 'S2']);
+  assert.deepEqual(R.withFollowUps(store, [{ id: 'S1' }, { id: 'S2' }], store.scenes).map((p) => p.id), ['S1', 'S2', 'S3']);
+  const text = R.renderRecalled(store, R.shownPicks(picks, 4));
+  assert.match(text, /\(S1 바로 다음 장면: 그 뒤 실제로 일어난 일\)\n- 긴 머리: 서아가 일부러 길게 남김\.\n- 서아가 머리를 길게 남김\./);
+  assert.doesNotMatch(text, /우산을 챙김/, 'told briefly: the summary and two main events');
+  // The last scene has none after it; one inside the window is left to the window.
+  assert.deepEqual(R.withFollowUps(store, [{ id: 'S4' }], store.scenes).map((p) => p.id), ['S4']);
+  assert.deepEqual(R.withFollowUps(store, [{ id: 'S1' }], store.scenes.slice(0, 1)).map((p) => p.id), ['S1']);
 });
 
 test('a question and its answer written as two scenes become one, and the answer is kept', () => {
