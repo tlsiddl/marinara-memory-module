@@ -137,9 +137,12 @@ const clean = (t) => String(t || '').replace(/<\/?speaker[^>]*>/g, '').replace(/
 
 /**
  * The question side: the newest user message alone (the long replies before it pull the search toward the
- * scene going on now). A very short message ("응", "그거?") borrows the end of the reply just before it.
+ * scene going on now). A very short message ("응", "그거?") borrows the end of the reply just before it. A reply
+ * asked for with no new message (the chat ends on a reply) goes on from that reply: its end is the question.
  */
 function queryText(recent, userMessage) {
+  const last = recent.at(-1);
+  if (!userMessage && last && (last.role === 'assistant' || last.role === 'narrator') && clean(last.content)) return clean(last.content).slice(-QUERY_MAX_CHARS * 2);
   const latest = clean(userMessage || [...recent].reverse().find((m) => m.role === 'user')?.content || '');
   if (latest.length >= 15) return latest.slice(0, QUERY_MAX_CHARS * 2);
   const before = clean([...recent].reverse().find((m) => m.role !== 'user')?.content || '').slice(-400);
