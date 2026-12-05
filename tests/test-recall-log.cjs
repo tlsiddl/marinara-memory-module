@@ -122,3 +122,48 @@ test('the whole memory size is the one chosen in the settings, else the server d
     X.saveSettings(before);
   }
 });
+
+test('the tokens a provider served from its prompt cache are counted when it says, and kept on the call', async () => {
+  assert.equal(X.cachedTokens({ promptTokens: 9000, cachedPromptTokens: 8000 }), 8000, 'as Marinara passes it on');
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000, prompt_tokens_details: { cached_tokens: 7000 } }), 7000);
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000, prompt_cache_hit_tokens: 6000 }), 6000, 'DeepSeek style');
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000 }), null, 'not said: unknown, not zero');
+  assert.equal(X.cachedTokens({ cachedPromptTokens: 0 }), 0);
+  const model = { name: 't', model: 'm', provider: { chatComplete: async () => ({ content: '{"recall":[]}', usage: { promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 900 } }) } };
+  const before = JSON.parse(JSON.stringify(X.loadUsage().days));
+  await X.askModel(model, [{ role: 'system', content: 'x' }, { role: 'user', content: 'y' }], { maxTokens: 50 });
+  assert.equal(model.lastUsage.cachedPromptTokens, 900);
+  const day = Object.values(X.loadUsage().days).at(-1);
+  const was = Object.values(before).at(-1) || {};
+  assert.equal((day.cached || 0) - (was.cached || 0), 900);
+  assert.equal((day.cacheReported || 0) - (was.cacheReported || 0), 1);
+});
+
+test('a site that tells its cache by another name (DeepSeek style) is still counted, from the usage as it sent it', async () => {
+  // A provider like Marinara's: its parser keeps only prompt_tokens_details.cached_tokens.
+  class Provider {
+    static extractChatCompletionsUsage(usage) {
+      return usage ? { promptTokens: usage.prompt_tokens ?? 0, completionTokens: usage.completion_tokens ?? 0, cachedPromptTokens: usage.prompt_tokens_details?.cached_tokens } : undefined;
+    }
+    constructor(raw) { this.rawUsage = raw; }
+    async chatComplete() { return { content: '{"recall":[]}', usage: Provider.extractChatCompletionsUsage(this.rawUsage) }; }
+  }
+  class Site extends Provider {}
+  const raw = { prompt_tokens: 50000, completion_tokens: 40, prompt_cache_hit_tokens: 48000, prompt_cache_miss_tokens: 2000 };
+  const model = { name: 't', model: 'm', provider: new Site(raw) };
+  const before = JSON.parse(JSON.stringify(X.loadUsage().days));
+  await X.askModel(model, [{ role: 'system', content: 'x' }, { role: 'user', content: 'y' }], { maxTokens: 50 });
+  assert.equal(X.cachedTokens(model.lastUsage), 48000);
+  assert.deepEqual(model.lastUsage.raw, raw);
+  assert.deepEqual(X.loadUsage().lastRaw.numbers, raw);
+  const day = Object.values(X.loadUsage().days).at(-1);
+  const was = Object.values(before).at(-1) || {};
+  assert.equal((day.cached || 0) - (was.cached || 0), 48000);
+  // Marinara's own calls (outside the memory's) get exactly what they got before, with nothing added.
+  assert.deepEqual(Provider.extractChatCompletionsUsage(raw), { promptTokens: 50000, completionTokens: 40, cachedPromptTokens: undefined });
+  // A site that says nothing about its cache: unknown, not zero.
+  const quiet = { name: 'q', model: 'm', provider: new Site({ prompt_tokens: 100, completion_tokens: 5 }) };
+  await X.askModel(quiet, [{ role: 'user', content: 'y' }], { maxTokens: 50 });
+  assert.equal(X.cachedTokens(quiet.lastUsage), null);
+  assert.deepEqual(X.usageNumbers({ a: 1, b: { c: 2, d: 'x' }, e: [3] }), { a: 1, 'b.c': 2 });
+});

@@ -2531,7 +2531,7 @@
   function costCard() {
     const u = serverStatus?.usage;
     if (!u) return '';
-    const line = (label, d) => `<div class="cost-row"><span>${label}</span><b>호출 ${d.calls}번</b><small>입력 ${kTok(d.input)} · 출력 ${kTok(d.output)} 토큰${d.estimated ? ' (일부 어림)' : ''}</small></div>`;
+    const line = (label, d) => `<div class="cost-row"><span>${label}</span><b>호출 ${d.calls}번</b><small>입력 ${kTok(d.input)} · 출력 ${kTok(d.output)} 토큰${d.estimated ? ' (일부 어림)' : ''}${d.cacheReported ? ` · 캐시 ${kTok(d.cached)} (캐시를 알려 준 호출 ${d.cacheReported}번)` : ''}</small></div>`;
     return `<div class="paper"><h2>기억 비용</h2><p class="hint">기억 모듈이 정리·점검·번역에 쓴 모델 호출입니다(답변 자체는 빼고, 모든 방 합계).</p>${line('오늘', u.today)}${line('최근 7일', u.week)}</div>`;
   }
 

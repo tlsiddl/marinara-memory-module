@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-flow-'));
 process.env.DATA_DIR = dir;
+// A short recall limit, so a model that runs out of time can be tried here (the fake model otherwise answers at once).
+process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS = '4500';
 const V = require('../memory-module/lib/vectors.cjs');
 const S = require('../memory-module/lib/scenes.cjs');
 const service = require('../memory-module/lib/service.cjs');
@@ -23,9 +25,10 @@ const SCENES = Array.from({ length: 40 }, (_, i) => scene(i + 1, `장면${i + 1}
 const ROWS = Array.from({ length: 60 }, (_, i) => ({ id: `m${i + 1}`, role: i % 2 ? 'assistant' : 'user', content: `메시지 ${i + 1}`, characterId: null, activeSwipeIndex: 0, extra: '{}' }));
 let score = 0.9;
 let asked = 0;
+let respond = null; // when set: how the model answers this time (given the call's options)
 let reply = { recall: [{ scene: 'S1', sure: 'high' }, { scene: 'S2', sure: 'mid' }, { scene: 'S38', sure: 'mid' }] };
 const provider = {
-  async chatComplete() { asked++; return { content: JSON.stringify(reply), usage: {} }; },
+  async chatComplete(messages, options) { asked++; if (respond) return respond(options); return { content: JSON.stringify(reply), usage: {} }; },
   // The question points along the first axis; scene n's vector leans to it less as n grows, so S1 is closest.
   async embed(texts) { return texts.map(() => [1, 0]); },
 };
@@ -46,6 +49,7 @@ const post = async (route, body) => {
 
 beforeEach(() => {
   asked = 0;
+  respond = null;
   X.saveSettings({ connection: 'c1', embedding: { model: 'Qwen/Qwen3-Embedding-8B' }, recall: 'model', recallAmount: 'more', recallPick: 'mix', chats: { [CHAT]: { enabled: true } } });
   const store = { ...S.emptyStore(), scenes: SCENES };
   X.saveScenes(CHAT, store);
@@ -82,4 +86,27 @@ test('skip: nothing close — the model is not asked; close enough — it is', a
   assert.equal(asked, 0);
   assert.equal(result.picks.length, 0);
   score = 0.9;
+});
+
+test('an answer handed back only when the time ran out (cut off) is not used: the quick way stands in', async () => {
+  // Like a provider that returns what had come so far when the request is stopped, instead of failing.
+  respond = (options) => new Promise((resolve) => options.signal.addEventListener('abort', () => resolve({ content: '{"recall":[{"scene":"S1","sure":"high"},{"scene":"S', finishReason: 'stop', usage: {} }), { once: true }));
+  const { result } = await recall();
+  assert.equal(result.used, 'fast');
+  assert.match(result.error, /초 안에 회상이 끝나지 않아/);
+  assert.ok(result.steps.model >= 1000 && result.steps.search >= 0, JSON.stringify(result.steps));
+});
+
+test('an answer without its list of scenes (one scene\'s braces) is not read as the answer', async () => {
+  respond = async () => ({ content: '{"scene":"S1","sure":"high"}', usage: {} });
+  const { result } = await recall();
+  assert.equal(result.used, 'fast');
+  assert.match(result.error, /읽지 못했습니다/);
+});
+
+test('the time of the meaning search and of the memory model are kept apart', async () => {
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.ok(Number.isFinite(result.steps.search) && Number.isFinite(result.steps.model), JSON.stringify(result.steps));
+  assert.ok(result.steps.waited > 3000, 'the model was given what was left of the limit');
 });

@@ -115,15 +115,21 @@ test('a long story: the table of contents groups old scenes under chapters and c
   assert.deepEqual(picks.map((p) => p.id), ['S15']);
 });
 
-test('a long contents list drops event lines before titles, and keeps the scenes the meaning search found whole', () => {
+test('a long contents list drops event lines before titles, the same way every turn; a scene the meaning search found gets its whole line after it', () => {
   const list = Array.from({ length: 330 }, (_, i) => ({ id: `S${i + 1}`, start: i, end: i, time: null, place: null, title: `장면 ${i + 1}`, summary: `요약 ${i + 1} ${'내용 '.repeat(25)}`, events: [{ text: `사건 ${i + 1} ${'자세히 '.repeat(12)}`, importance: 'major', quotes: [] }], recollections: [] }));
   list[9].summary = '하준이 서아 때문에 빙결 공학 수석이 됐다';
-  const toc = R.buildToc(list, [], new Set(['S10']));
+  const toc = R.buildToc(list, []);
   assert.ok(toc.length <= 50500, String(toc.length));
-  assert.match(toc, /^S10 \| .*빙결 공학 수석.*사건 10/m, 'kept whole');
+  assert.match(toc, /^S10 \|  \| 장면 10: 하준이 서아 때문에 빙결 공학 수석이 됐다$/m, 'shortened like its neighbours');
   assert.match(toc, /^S1 \|  \| 장면 1: 요약 1/m, 'old ones keep their summary first');
-  const prompt = R.buildRecallPrompt(list, null, [], '빙결 공학 얘기', [], [{ id: 'S10', score: 0.8 }])[1].content;
-  assert.match(prompt, /## 뜻이 가까운 장면[^\n]*\n- S10 장면 10/);
+  const ask = (text, semantic) => R.buildRecallPrompt(list, null, [], text, [], semantic)[1].content;
+  const prompt = ask('빙결 공학 얘기', [{ id: 'S10', score: 0.8, piece: 0 }]);
+  assert.match(prompt, /## 뜻이 가까운 장면[^\n]*\n- S10 \|  \| 장면 10: 하준이 서아 때문에 빙결 공학 수석이 됐다 ·사건 10 자세히.* — 가까운 사건: 사건 10/, 'its whole line, as the table used to keep it');
+  // The table is the start of the prompt, and it is the same whatever the turn is about.
+  const other = ask('다른 얘기', [{ id: 'S200', score: 0.7 }]);
+  const head = (p) => p.slice(0, p.indexOf('\n\n## 뜻이 가까운 장면'));
+  assert.equal(head(prompt), head(other));
+  assert.ok(prompt.startsWith(`## 지난 장면 목차\n${toc}\n`));
 });
 
 test('close-in-meaning scenes that did not come up in full go in as just the matching event', () => {
@@ -134,4 +140,14 @@ test('close-in-meaning scenes that did not come up in full go in as just the mat
   const text = R.renderNearEvents(store, [{ id: 'S1', piece: 1 }, { id: 'S2', piece: null }], [{ id: 'S2' }]);
   assert.match(text, /^\[뜻이 가까운 지난 사건\]\n- 24-10-20 17:32 · 침실 — 등산: 하루가 하준이 서아 때문에 동아리방에 살았다고 폭로\n  하루 → 서아: "Mr\. I-Dont-Care/);
   assert.doesNotMatch(text, /브런치/, 'already shown in full');
+});
+
+test('a scene the message names by a rare word, shortened in the table, gets its whole line after it', () => {
+  const list = Array.from({ length: 330 }, (_, i) => ({ id: `S${i + 1}`, start: i, end: i, time: null, place: null, title: `장면 ${i + 1}`, summary: `요약 ${i + 1} ${'내용 '.repeat(25)}`, events: [{ text: `사건 ${i + 1} ${'자세히 '.repeat(12)}`, importance: 'major', quotes: [] }], recollections: [] }));
+  list[4].summary = '오로라 아스트랄 보고서를 끝냄';
+  const prompt = R.buildRecallPrompt(list, null, [], '오로라 아스트랄 보고서는?', [], [])[1].content;
+  assert.match(prompt, /## 방금 메시지의 드문 낱말이 나온 장면\n- S5 \|  \| 장면 5: 오로라 아스트랄 보고서를 끝냄 ·사건 5/);
+  // No such line when the table already has it whole, or on a turn with no new message.
+  assert.doesNotMatch(R.buildRecallPrompt(list.slice(0, 5), null, [], '오로라 아스트랄 보고서는?', [], [])[1].content, /드문 낱말이 나온 장면/);
+  assert.doesNotMatch(R.buildRecallPrompt(list, null, [{ role: 'assistant', speaker: 'x', content: '오로라 아스트랄 보고서는 끝났다.' }], '', [], [])[1].content, /드문 낱말이 나온 장면/);
 });
