@@ -50,10 +50,13 @@ test('the model ran out of time: the three scenes closest in meaning stand in; n
   assert.deepEqual(R.fallbackPicks(undefined), []);
 });
 
-test('a shorter table of contents stays under its limit and still names the scenes pointed at', () => {
+test('a shorter table of contents stays under its limit and still names every scene', () => {
   const long = { ...store, scenes: store.scenes.map((s) => ({ ...s, summary: '요약 '.repeat(200) })) };
-  const toc = R.buildToc(long.scenes, [], new Set(['S1']), 2500);
-  assert.ok(toc.length < R.buildToc(long.scenes, [], new Set(['S1'])).length);
-  assert.match(toc, /제목1: 요약/);
+  const toc = R.buildToc(long.scenes, [], 2500);
+  assert.ok(toc.length < R.buildToc(long.scenes, []).length);
+  assert.match(toc, /S1 \|/);
   assert.match(toc, /S8 \|/);
+  // A scene pointed at this turn whose line was shortened gets it whole after the table.
+  const prompt = R.buildRecallPrompt(long.scenes, null, [], '그 일', [], [{ id: 'S1', score: 0.8 }], { tocChars: 2500 })[1].content;
+  assert.match(prompt, /## 뜻이 가까운 장면[^\n]*\n- S1 \|[^\n]*: 요약 요약/);
 });

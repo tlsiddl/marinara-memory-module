@@ -23,7 +23,7 @@ const RECALL_PROMPT = `너는 장기 롤플레이의 기억 관리자야. 곧 �
 - 인물이 그 일을 언급하거나, 그 일 때문에 지금의 말과 행동이 달라질 장면. 예) 지금 다투는 이유가 예전 사건이면 그 사건.
 - 지금 대화에서 누가 예전 일을 묻거나 떠올리면 그 장면.
 - 분위기만 비슷한 장면은 고르지 마. 꼭 필요한 것만 최대 ${MAX_RECALL}개, 중요한 순서로. 없으면 빈 배열.
-- 목차에 있는 장면 번호만 써. 오래된 시기는 챕터(C3 등)로 묶여 있어. 챕터 안의 장면이 안 보이면 챕터 번호를 골라도 돼(그 챕터에서 지금 대화와 가장 맞는 장면이 떠올라).
+- 목차나 그 뒤 칸에 나온 장면 번호만 써. 오래된 시기는 챕터(C3 등)로 묶여 있어. 챕터 안의 장면이 안 보이면 챕터 번호를 골라도 돼(그 챕터에서 지금 대화와 가장 맞는 장면이 떠올라).
 
 출력 형식: {"recall":[{"scene":"S12","why":"짧은 이유"}]}`;
 
@@ -96,8 +96,17 @@ function tocLine(scene, short = false) {
 /**
  * The table of contents: scenes in order, old ones under their chapter's heading. A long story first shrinks
  * the oldest scene lines to titles, then leaves only the chapter headings for the oldest chapters.
+ *
+ * The same scenes and the same room always give the same text: no scene is spared for what the talk is about now, so
+ * the table can be the same from one reply to the next and a model that caches the start of its prompt can reuse it.
+ * What the meaning search or a rare word points at this turn is told after it (buildRecallPrompt).
  */
-function buildToc(list, chapters = [], keep = new Set(), maxChars = TOC_MAX_CHARS) {
+function buildToc(list, chapters = [], maxChars = TOC_MAX_CHARS) {
+  return tocRows(list, chapters, maxChars).text;
+}
+
+/** The table of contents, and how far each scene's line was shrunk in it ('full' · 'summary' · 'title' · 'hidden'). */
+function tocRows(list, chapters = [], maxChars = TOC_MAX_CHARS) {
   const chapterOf = new Map();
   for (const c of chapters) for (const id of c.scenes) chapterOf.set(id, c);
   const rows = [];
@@ -107,36 +116,46 @@ function buildToc(list, chapters = [], keep = new Set(), maxChars = TOC_MAX_CHAR
     if (c && c !== current) rows.push({ head: true, chapter: c, text: `## ${c.id} ${c.time ? `${c.time} · ` : ''}${c.title} (${c.scenes[0]}~${c.scenes.at(-1)}): ${c.summary}` });
     if (!c && current) rows.push({ head: true, chapter: null, text: '## 챕터로 묶이지 않은 최근 장면' });
     current = c;
-    rows.push({ scene, chapter: c, text: tocLine(scene) });
+    rows.push({ scene, chapter: c, text: tocLine(scene), level: 'full' });
   }
   const size = () => rows.reduce((n, r) => n + (r.hidden ? 0 : r.text.length + 1), 0);
-  // Oldest first: drop the event lines (keep the summary), then keep only the title, then leave just the chapter
-  // heading. Scenes the meaning search or a rare word pointed at keep their whole line.
-  const shrinkable = (r) => r.scene && !keep.has(r.scene.id);
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, 'summary');
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i])) rows[i].text = tocLine(rows[i].scene, true);
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (shrinkable(rows[i]) && rows[i].chapter) rows[i].hidden = true;
-  return rows.filter((r) => !r.hidden).map((r) => r.text).join('\n');
+  // Oldest first: drop the event lines (keep the summary), then keep only the title, then leave just the chapter heading.
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene) Object.assign(rows[i], { text: tocLine(rows[i].scene, 'summary'), level: 'summary' });
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene) Object.assign(rows[i], { text: tocLine(rows[i].scene, true), level: 'title' });
+  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene && rows[i].chapter) Object.assign(rows[i], { hidden: true, level: 'hidden' });
+  return { text: rows.filter((r) => !r.hidden).map((r) => r.text).join('\n'), levels: new Map(rows.filter((r) => r.scene).map((r) => [r.scene.id, r.level])) };
 }
 
-/** recent: prepared messages just before the reply; userMessage: the new user turn, if any. */
+/**
+ * recent: prepared messages just before the reply; userMessage: the new user turn, if any.
+ *
+ * The instructions and the table of contents come first and are the same from one reply to the next (a model that
+ * caches the start of its prompt reuses them); everything that changes with the turn comes after: the scenes close in
+ * meaning, the one the message names by a rare word, what is still open, the talk now. A scene this turn points at
+ * whose line the table shortened gets its whole line there, so the memory model reads as much as before.
+ */
 function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], semantic = [], { tocChars = TOC_MAX_CHARS, pick = 'default', why = true } = {}) {
-  const latestText = latestUser(recent, userMessage).text;
-  const direct = directHit(list, latestText);
-  const keep = new Set([...semantic.map((x) => x.id), ...(direct ? [direct.id] : [])]);
-  const parts = ['## 지난 장면 목차', buildToc(list, chapters, keep, tocChars)];
+  const latest = latestUser(recent, userMessage);
+  // As in the recall itself: a reply's own long text (no new message) is no rare-word question.
+  const direct = latest.continued ? null : directHit(list, latest.text);
+  const toc = tocRows(list, chapters, tocChars);
+  const parts = ['## 지난 장면 목차', toc.text];
+  const byId = new Map(list.map((s) => [s.id, s]));
+  const whole = (id) => (toc.levels.get(id) && toc.levels.get(id) !== 'full' && byId.get(id) ? tocLine(byId.get(id)) : null);
   if (semantic.length) {
-    const titles = new Map(list.map((s) => [s.id, s.title]));
-    const byId = new Map(list.map((s) => [s.id, s]));
     const near = semantic.map((x) => {
-      const e = x.piece != null ? byId.get(x.id)?.events?.[x.piece] : null;
-      return `- ${x.id} ${titles.get(x.id) || ''}${e ? ` — 가까운 사건: ${e.text}` : ''}`;
+      const scene = byId.get(x.id);
+      const e = x.piece != null ? scene?.events?.[x.piece] : null;
+      const line = whole(x.id) || `${x.id} ${scene?.title || ''}`;
+      return `- ${line}${e ? ` — 가까운 사건: ${e.text}` : ''}`;
     });
     parts.push('', '## 뜻이 가까운 장면 (낱말이 달라도 내용이 비슷함, 참고용)', ...near);
   }
+  if (direct && !semantic.some((x) => x.id === direct.id) && whole(direct.id)) {
+    parts.push('', '## 방금 메시지의 드문 낱말이 나온 장면', `- ${whole(direct.id)}`);
+  }
   const open = ledger ? L.renderCompact(ledger) : '';
   if (open) parts.push('', '## 아직 끝나지 않은 일', open);
-  const latest = latestUser(recent, userMessage);
   const before = latest.message ? recent.slice(0, recent.lastIndexOf(latest.message)) : recent;
   parts.push('', '## 지금 대화 (바로 앞)');
   for (const m of before.slice(-4)) parts.push(`${m.speaker}: ${m.content.slice(-1200)}`);
@@ -629,4 +648,4 @@ function renderNearEvents(store, semantic, picks, { max = 6, maxChars = 5000, tr
   return blocks.length ? `[뜻이 가까운 지난 사건]\n${blocks.join('\n')}` : '';
 }
 
-module.exports = { unrelatedTurn, agreeingPicks, UNRELATED_MAX, AGREE_RANK, PICK_MODES, recallPrompt, sureEnough, renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
+module.exports = { tocRows, tocLine, unrelatedTurn, agreeingPicks, UNRELATED_MAX, AGREE_RANK, PICK_MODES, recallPrompt, sureEnough, renderBrief, fallbackPicks, stems, commonWords, MAX_PICKS, renderNearEvents, buildToc, rawHits, renderRaw, latestUser, directHit, withDirectHit, MAX_RECALL, RECALL_PROMPT, candidates, buildRecallPrompt, applyRecall, fastRecall, renderRecalled, words, withFollowUps, shownPicks };
