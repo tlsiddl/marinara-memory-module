@@ -3599,18 +3599,72 @@ function commitChapter(store, chapter) {
   store.nextChapter = Number(chapter.id.slice(1)) + 1;
 }
 
+/* ---------- exact details ("※") whose day has gone by ---------- */
+
+const WEEKDAY_NAMES = [['sunday', 'sun', '일요일'], ['monday', 'mon', '월요일'], ['tuesday', 'tue', 'tues', '화요일'], ['wednesday', 'wed', '수요일'], ['thursday', 'thu', 'thurs', '목요일'], ['friday', 'fri', '금요일'], ['saturday', 'sat', '토요일']];
+/** The last story day a chapter (or arc) covers: from its own time, else from its newest dated scene. */
+function itemDay(store, item, today = null) {
+  const lastDate = (t) => {
+    const all = String(t || '').match(/(?<!\d)\d{2,4}-\d{1,2}-\d{1,2}(?!\d)/g);
+    return all ? L.parseClock(all.at(-1), today)?.date || null : null;
+  };
+  const own = lastDate(item?.time);
+  if (own) return own;
+  const ids = new Set([...(item?.scenes || []), ...(item?.chapters || []).flatMap((id) => (store?.chapters || []).find((c) => c.id === id)?.scenes || [])]);
+  const scenes = (store?.scenes || []).filter((s) => ids.has(s.id));
+  for (let i = scenes.length - 1; i >= 0; i--) {
+    const d = lastDate(scenes[i].time);
+    if (d) return d;
+  }
+  return null;
+}
+/**
+ * Whether an exact detail ("※") is about a day that has gone by: every day it names, a written date or one counted
+ * from the chapter's own day (today, tonight, tomorrow, a weekday), is before the story's today. A detail that names
+ * no day, or reads as a standing rule ("from", "until", "next time", "부터", "까지"), stays: its time is not over.
+ * A stamp at its end saying when it was set ("(26-12-04 02:01)") is not a day it is about.
+ */
+function detailPast(text, day, today) {
+  if (!today) return false;
+  const t = String(text || '').replace(/\s*\(\s*\d{2,4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*\)\s*\.?\s*$/, '');
+  if (/\b(?:from|starting|since|until|till|unless|whenever|every|each|always|never|anymore|next time|from now)\b|부터|까지|때마다|매일|항상|다음에|다음번/i.test(t)) return false;
+  const days = [];
+  for (const m of t.match(/(?<![\d:])\d{2,4}-\d{1,2}-\d{1,2}(?![\d:])|\d{1,2}\s*월\s*\d{1,2}\s*일|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?\b/gi) || []) {
+    const d = L.parseClock(m, today)?.date;
+    if (d) days.push(d);
+  }
+  if (day) {
+    if (/\b(?:today|tonight|this (?:morning|afternoon|evening))\b|오늘/i.test(t)) days.push(day);
+    if (/\btomorrow\b|내일/i.test(t)) days.push(L.addDays(day, 1));
+    const weekday = new Date(`${day}T00:00:00Z`).getUTCDay();
+    WEEKDAY_NAMES.forEach((names, n) => {
+      const said = names.some((w) => (/[가-힣]/.test(w) ? t.includes(w) : new RegExp(`\\b${w}\\b`, 'i').test(t)));
+      if (said) days.push(L.addDays(day, (n - weekday + 7) % 7));
+    });
+  }
+  return days.length > 0 && days.every((d) => d < today);
+}
+/** A chapter or arc with only the exact details whose day has not gone by. */
+function liveKeep(store, item, today) {
+  if (!today || !item?.keep?.length) return item;
+  const day = itemDay(store, item, today);
+  const keep = item.keep.filter((t) => !detailPast(t, day, today));
+  return keep.length === item.keep.length ? item : { ...item, keep };
+}
+
 /** "[지난 이야기 흐름]": newest chapters whole, older ones shorter, the oldest just their titles, in order. */
 // A shortened chapter keeps this many of its exact details.
 const SHORT_KEEP = 3;
 function renderChapters(store, limit = 4000, query = '', today = null, { pin = null, trace = null } = {}) {
   // A chapter or arc whose parts were changed by hand is left out until it is summarized again: its scenes (or
   // chapters) are shown instead, so the hand fix is what goes in, never the old summary.
-  const all = (store.chapters || []).filter((c) => !c.stale);
+  // Exact details about a day that has gone by ("the laundry comes at 5:30 on the 4th") are not told any more.
+  const all = (store.chapters || []).filter((c) => !c.stale).map((c) => liveKeep(store, c, today));
   if (!all.length) return '';
   const HEAD = '[지난 이야기 흐름]\n';
   // The oldest part of the story is told by its arcs, so it always has a line; the chapters inside an arc come
   // in on their own only when the talk touches them or they hold a date still ahead.
-  const arcs = (store.arcs || []).filter((a) => a.chapters?.length && !a.stale);
+  const arcs = (store.arcs || []).filter((a) => a.chapters?.length && !a.stale).map((a) => liveKeep(store, a, today));
   const arced = new Set(arcs.flatMap((a) => a.chapters));
   const arcText = arcs.length ? arcLines(arcs, Math.floor((limit - HEAD.length) * 0.35)) : [];
   const pinned = new Set();
@@ -4032,7 +4086,9 @@ function applyFactMerge(store, about, facts, result, now = new Date().toISOStrin
  * The memory text for scenes that have left the context window (start before `firstInside`).
  * All of them get a one-line summary (newest `maxSummaries`); the newest `expand` get events and recollections.
  */
-function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, expand = 2, maxFacts = 70, factChars = 4500, chapterChars = 4000, query = '', today = null, npc = false, present = [], hideFacts = null, skipScenes = null, skipChapters = null, pin = null, trace = null, brief = 0 } = {}) {
+/** What a one-line scene says instead of its summary when the same scene is told in full among the recalled scenes. */
+const TOLD_BELOW = '(아래 「지금 떠오르는 지난 장면」에 자세히)';
+function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, expand = 2, maxFacts = 70, factChars = 4500, chapterChars = 4000, query = '', today = null, npc = false, present = [], hideFacts = null, skipScenes = null, skipChapters = null, pin = null, trace = null, brief = 0, toldBelow = null } = {}) {
   // Scenes already folded into a chapter are told by the chapter.
   // (a chapter waiting to be summarized again after a hand edit does not count: its scenes speak for themselves)
   const chaptered = new Set((store.chapters || []).filter((c) => !c.stale).flatMap((c) => c.scenes));
@@ -4048,12 +4104,17 @@ function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, 
     const cast = castOf(store);
     // `brief`: only the newest so many scenes keep their whole summary; older ones are told in one sentence.
     const tell = (s, i) => (brief && i < shown.length - brief ? (s.summary.match(/^[^.!?。]*[.!?。]/) || [s.summary])[0] : s.summary);
-    const blocks = shown.map((s, i) => `${sceneHead(s, offset + i, i ? shown[i - 1] : null)}: ${tell(s, i)}${memoryNote(s, cast)}`);
+    // A scene also told in full among the recalled scenes keeps only its line's head here (its time and place, so the
+    // next line's "같은 곳" still points at the right place): the summary would be said twice.
+    const blocks = shown.map((s, i) => (toldBelow?.has(s.id)
+      ? `${sceneHead(s, offset + i, i ? shown[i - 1] : null)} ${TOLD_BELOW}`
+      : `${sceneHead(s, offset + i, i ? shown[i - 1] : null)}: ${tell(s, i)}${memoryNote(s, cast)}`));
     const blockIds = shown.map((s) => s.id);
     let used = blocks.join('\n').length;
     // Expand the newest scenes first, as long as the budget holds.
     for (let k = 0; k < Math.min(expand, shown.length); k++) {
       const i = shown.length - 1 - k;
+      if (toldBelow?.has(shown[i].id)) continue;
       const full = renderExpanded(shown[i], offset + i, store.personas || [], cast, { npc });
       if (used - blocks[i].length + full.length > maxChars) break;
       used += full.length - blocks[i].length;
@@ -4131,6 +4192,7 @@ function renderScenes(store, firstInside, { maxChars = 9000, maxSummaries = 40, 
 }
 
 module.exports = {
+  detailPast, liveKeep, itemDay, TOLD_BELOW,
   redateText,
   redateScenes,
   isStoryScene,

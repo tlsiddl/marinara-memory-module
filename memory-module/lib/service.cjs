@@ -4057,7 +4057,14 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const leftOutFacts = [...prefs.excluded].filter((id) => id[0] === 'F');
     if (leftOutFacts.length) hideFacts = new Set([...(hideFacts || []), ...leftOutFacts]);
     if (trace) trace.over = { scenes: [], chapters: [], facts: [] };
-    const overview = S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, brief: detail.briefOverview || 0, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null });
+    // A scene recalled below loses its one-line summary here (it would be said twice); if it then finds no room
+    // below after all, the overview is made again with its summary.
+    const overviewWith = (toldBelow) => {
+      if (trace) trace.over = { scenes: [], chapters: [], facts: [] };
+      return S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, brief: detail.briefOverview || 0, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null, toldBelow });
+    };
+    const toldBelow = new Set(picks.map((p) => p.id));
+    let overview = overviewWith(toldBelow);
     if (overview) {
       lead.push(overview);
       room -= overview.length + 2;
@@ -4071,6 +4078,12 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const sceneRoom = Math.min(amount.sceneChars, room);
     const recalled = room > 500 ? R.renderRecalled(scenes, picks, { maxChars: sceneRoom, npc, after, detailed: detail.detailed ?? Infinity, trace: shown, skipped }) : '';
     if (trace) trace.recalled = shown;
+    const shownIds = new Set(shown.map((p) => p.id));
+    if ([...toldBelow].some((id) => !shownIds.has(id))) {
+      const again = overviewWith(new Set([...toldBelow].filter((id) => shownIds.has(id))));
+      const at = lead.indexOf(overview);
+      if (at >= 0 && again) { room -= again.length - overview.length; lead[at] = again; overview = again; }
+    }
     renderNote = { at: new Date().toISOString(), room: sceneRoom, recalledChars: recalled.length, shown: shown.map((p) => p.id), skipped, notOffered: basePicks.filter((p) => !picks.includes(p)).map((p) => p.id) };
     if (recalled) {
       story.push(recalled);
