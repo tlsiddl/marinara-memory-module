@@ -2898,14 +2898,21 @@ const planKey = (t) => `${t?.title || ''}|${t?.detail || ''}`;
 /** A plan whose hidden line could not be written this many times is left bare until its text changes. */
 const MYSTERY_TRIES = 2;
 
+/** A promise or task with a set period (not a set day) that ended before the story's today ("기간 지남"). */
+function periodOver(t, today) {
+  return !!(today && !t?.due && t?.period?.to && t.kind !== 'emotion' && t.period.to < today);
+}
+
 function renderCompact(ledger, { maxChars = 2400, query = '', today = ledger?.storyDate || null, exclude = null, pin = null, trace = null } = {}) {
   const threads = ledger?.threads || [];
   const lastNumber = ledger?.lastNumber ?? Math.max(0, ...threads.map(lastSeen));
   const lines = [];
   let used = 0;
   // Items the user left out (빼기) never go in by themselves; items marked 중요 go first, even when faded or shelved.
-  const open = threads.filter((t) => t.status === 'open' && !exclude?.has(t.id));
-  const marked = pin?.size ? open.filter((t) => pin.has(t.id)) : [];
+  // A promise or task whose set period has ended ("기간 지남") is not told any more, unless it is marked 중요.
+  const all = threads.filter((t) => t.status === 'open' && !exclude?.has(t.id));
+  const marked = pin?.size ? all.filter((t) => pin.has(t.id)) : [];
+  const open = all.filter((t) => marked.includes(t) || !periodOver(t, today));
   const dated = open.filter((t) => deadlineOf(t) && !marked.includes(t));
   const due = dated
     .filter((t) => !shelved(t, today, lastNumber))
@@ -2941,6 +2948,7 @@ function renderCompact(ledger, { maxChars = 2400, query = '', today = ledger?.st
 
 module.exports = {
   markOoc,
+  periodOver,
   tidyOocThreads,
   buildPlanMysteryPrompt, mysteryLeaks, planKey, MYSTERY_TRIES,
   applyPlanMysteries,

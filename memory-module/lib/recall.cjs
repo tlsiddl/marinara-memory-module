@@ -140,16 +140,28 @@ function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], sem
   const before = latest.message ? recent.slice(0, recent.lastIndexOf(latest.message)) : recent;
   parts.push('', '## 지금 대화 (바로 앞)');
   for (const m of before.slice(-4)) parts.push(`${m.speaker}: ${m.content.slice(-1200)}`);
-  if (latest.text) parts.push('', `## 방금 들어온 메시지${latest.message?.speaker ? ` (${latest.message.speaker})` : ''}`, latest.text.slice(-1500));
+  if (latest.text && latest.continued) parts.push('', '## 새 메시지 없이 이어 쓰는 차례: 바로 앞 답의 끝 (다음 답은 여기서 이어짐)', latest.text.slice(-1500));
+  else if (latest.text) parts.push('', `## 방금 들어온 메시지${latest.message?.speaker ? ` (${latest.message.speaker})` : ''}`, latest.text.slice(-1500));
   return [
     { role: 'system', content: recallPrompt(pick, { why }) },
     { role: 'user', content: parts.join('\n') },
   ];
 }
 
-/** The user's newest turn: the one being sent now, or (on a reroll) the last user message already saved. */
+/** How much of the reply before is read as "what was just said" when a reply is asked for with no new message. */
+const CONTINUE_TAIL = 1500;
+const REPLY_ROLES = new Set(['assistant', 'narrator']);
+/**
+ * The user's newest turn: the one being sent now, or (on a reroll) the last user message already saved. A reply asked
+ * for with nothing new from the user (the chat ends on a reply, not on a user message: a "continue") goes on from that
+ * reply, so its end is what was just said (`continued`); the user's message before it may be half an hour old.
+ */
 function latestUser(recent, userMessage) {
   if (userMessage) return { text: String(userMessage), message: null };
+  const last = recent.at(-1);
+  if (last && REPLY_ROLES.has(last.role) && String(last.content || '').trim()) {
+    return { text: String(last.content).slice(-CONTINUE_TAIL), message: last, continued: true };
+  }
   const message = [...recent].reverse().find((m) => m.role === 'user') || null;
   return { text: message?.content || '', message };
 }
@@ -161,7 +173,7 @@ function latestUser(recent, userMessage) {
 /** A whole English (or Greek …) word counts as much as the two letter pairs a short Korean word gives, so one limit fits both. */
 const wordWeight = (w) => (w.length > 2 && (/^[a-z']+$/.test(w) || otherAlphabet(w)) ? 2 : 1);
 
-function directHit(list, text, { tr = null, common = null } = {}) {
+function directHit(list, text, { tr = null, common = null, names = null } = {}) {
   if (!list.length || !text) return null;
   const now = words(text);
   if (common) for (const w of common) now.delete(w);
@@ -180,7 +192,7 @@ function directHit(list, text, { tr = null, common = null } = {}) {
       score += weight * wordWeight(w);
       hits.push(w);
     }
-    if (score >= 2.2 && (!best || score > best.score) && enoughWords(said, hits, 2)) best = { id: scene.id, score, hits };
+    if (score >= 2.2 && (!best || score > best.score) && enoughWords(said, hits, 2, names)) best = { id: scene.id, score, hits };
   });
   return best;
 }
@@ -194,9 +206,14 @@ const holds = (x, w) => (latinWord(x) ? x.startsWith(w) : otherAlphabet(x) ? pla
  * solid word (an English or Greek word, a long number, a Korean word of three letters or more found along its length,
  * `pieces` of its pieces: "오로라" both of 오로·로라). A short Korean word alone ("타고", "보면", "팔을") is mostly
  * a verb form or a word with its ending, and pulled up an unrelated scene or passage nearly every turn.
+ * A two-letter Korean word that is one letter plus an ending or particle ("방을", "못한", "책은") does not count at all,
+ * not even as one of two: "못한" and "방을" together pulled up a scene about something else. A name the room knows
+ * (`names`, lowercased: "하은", "준서") still counts.
  */
-function enoughWords(said, hits, pieces = 1) {
-  const found = said.filter((x) => hits.some((w) => holds(x, w)));
+const WEAK_LAST = /[을를은는이가에의도로와과한할된될던고면며]$/;
+const weakWord = (x, names) => /^[가-힣]{2}$/.test(x) && WEAK_LAST.test(x) && !names?.has(x);
+function enoughWords(said, hits, pieces = 1, names = null) {
+  const found = said.filter((x) => !weakWord(x, names) && hits.some((w) => holds(x, w)));
   if (found.length >= 2) return true;
   const x = found[0];
   if (!x) return false;
@@ -286,7 +303,7 @@ function commonWords(messages, share = 0.05) {
   return new Set([...df].filter(([w, n]) => n >= 4 && (total.get(script(w)) || 0) >= 20 && n / total.get(script(w)) >= share).map(([w]) => w));
 }
 
-function rawHits(messages, text, { max = 2, maxChars = 1400, common = null } = {}) {
+function rawHits(messages, text, { max = 2, maxChars = 1400, common = null, names = null } = {}) {
   if (!messages.length || !text) return [];
   const now = stems(text);
   if (common) for (const w of common) now.delete(w);
@@ -303,7 +320,7 @@ function rawHits(messages, text, { max = 2, maxChars = 1400, common = null } = {
   let used = 0;
   const said = saidWords(text);
   // One word alone is enough only when it is in a few old messages at most ("오로라"; not "편하게", "하더라").
-  const enough = (hits) => enoughWords(said, hits) && (hits.length >= 2 || df.get(hits[0]) <= 3);
+  const enough = (hits) => enoughWords(said, hits, 1, names) && (hits.length >= 2 || df.get(hits[0]) <= 3);
   for (const { m, hits } of scored.filter((x) => enough(x.hits) && x.score >= Math.min(2.5, 0.9 * Math.log(messages.length + 1))).sort((a, b) => b.score - a.score).slice(0, max)) {
     const isTranslation = (i) => /^\(.*[가-힣]/.test(S.parseLine(m.sentences[i] || '').text);
     const picked = [];
@@ -536,27 +553,54 @@ function renderBrief(scene) {
 /**
  * after(scene): lines on how what began in that scene went on ("→ 그 뒤: …"), so an old scene is not read as now.
  * The chapter it falls in is named, so the reply model can place it in the story so far.
+ *
+ * The chosen scenes (and what came of them later) go in first, in order; one too long for the room left goes in told
+ * briefly (its summary and two main events), and only when even that does not fit is it skipped and the next one tried
+ * (it used to end the list, so one long scene kept out every scene after it). The scene right after a chosen one (told
+ * briefly) only takes room the chosen scenes left: it never pushes a chosen scene out.
+ * skipped: each pick left out or shortened for want of room, with the size it needed (`shortened`: went in briefly).
  */
-function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null, detailed = Infinity } = {}) {
-  const blocks = [];
+function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null, detailed = Infinity, skipped = null } = {}) {
+  const HEAD = '[지금 떠오르는 지난 장면]\n';
+  const taken = new Map();
   let used = 0;
-  for (const pick of picks) {
+  let count = 0;
+  const blockFor = (pick, short = false) => {
     const index = store.scenes.findIndex((s) => s.id === pick.id);
-    if (index < 0) continue;
+    if (index < 0) return null;
     const scene = store.scenes[index];
     const chapter = (store.chapters || []).find((c) => !c.stale && c.scenes.includes(scene.id));
-    const later = typeof after === 'function' ? after(scene) : [];
-    const brief = pick.next || (blocks.length >= detailed && !pick.pinned);
-    const body = brief ? renderBrief(scene) : [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...later].join('\n');
+    const brief = short || pick.next || (count >= detailed && !pick.pinned);
+    const body = brief ? renderBrief(scene) : [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...(typeof after === 'function' ? after(scene) : [])].join('\n');
     const where = chapter ? `(${chapter.id} 시기)\n` : '';
     const head = pick.next ? `(${pick.from} 바로 다음 장면: 그 뒤 실제로 일어난 일)` : `(${pick.from}에 이어진 장면)`;
-    const block = pick.follow ? `${head}\n${where}${body}` : `${where}${body}`;
-    if (used + block.length > maxChars) break;
-    blocks.push(block);
-    trace?.push(pick);
-    used += block.length;
-  }
-  return blocks.length ? `[지금 떠오르는 지난 장면]\n${blocks.join('\n\n')}` : '';
+    return pick.follow ? `${head}\n${where}${body}` : `${where}${body}`;
+  };
+  const tryAdd = (pick) => {
+    let block = blockFor(pick);
+    if (block == null) return;
+    // The heading, and the blank line between scenes, count too: the whole block stays within maxChars.
+    const cost = (b) => b.length + (taken.size ? 2 : HEAD.length);
+    if (used + cost(block) > maxChars) {
+      const full = block.length;
+      const short = pick.next ? null : blockFor(pick, true);
+      if (!short || used + cost(short) > maxChars) {
+        skipped?.push({ id: pick.id, chars: full, ...(pick.next ? { next: true } : {}) });
+        return;
+      }
+      skipped?.push({ id: pick.id, chars: full, shortened: short.length });
+      block = short;
+    }
+    used += cost(block);
+    taken.set(pick, block);
+    count++;
+  };
+  for (const pick of picks) if (!pick.next) tryAdd(pick);
+  const shown = new Set([...taken.keys()].map((p) => p.id));
+  for (const pick of picks) if (pick.next && shown.has(pick.from)) tryAdd(pick);
+  const order = picks.filter((p) => taken.has(p));
+  for (const pick of order) trace?.push(pick);
+  return order.length ? `${HEAD}${order.map((p) => taken.get(p)).join('\n\n')}` : '';
 }
 
 /**

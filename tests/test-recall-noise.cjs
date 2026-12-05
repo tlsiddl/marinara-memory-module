@@ -44,14 +44,30 @@ test('everyday English words are not content words', () => {
 
 test('a short Korean word alone is no reason for a scene; a solid word is, and two words are', () => {
   const list = [
-    scene('S1', 'The night bus', 'Viktor and Mina took the night bus.', [quote('"버스 타고 가자."')]),
+    scene('S1', 'The night bus', 'Viktor and Mina took the night bus.', [quote('"막차 버스 타고 가자."')]),
     scene('S2', 'The aurora report', 'Mina finished the aurora report.', [quote('"오로라 보고서 끝났어."')]),
     scene('S3', 'Rain', 'It rained all day.'),
     scene('S4', 'Breakfast', 'They ate eggs.'),
   ];
   assert.equal(R.directHit(list, '"타고 싶어."'), null, 'one short word that was in one quote');
   assert.equal(R.directHit(list, '"오로라 일은?"')?.id, 'S2', 'one long word, found along its length');
-  assert.equal(R.directHit(list, '"버스 타고 왔어."')?.id, 'S1', 'two words');
+  assert.equal(R.directHit(list, '"막차 버스 왔어."')?.id, 'S1', 'two words');
+  // A two-letter word that is one letter and an ending ("타고") is no second word: "버스" is alone.
+  assert.equal(R.directHit(list, '"버스 타고 왔어."'), null, 'a word and a verb form');
+});
+
+test('two short words that are a letter and an ending are no reason for a scene; a name the room knows is', () => {
+  const list = [
+    scene('S1', 'Collateral', 'Viktor took the warehouse.', [quote('"그 방을 못한 채로 넘겼어."')]),
+    scene('S2', 'The shop', 'Haeun opened the shop.', [quote('"하은 가게 열었어."')]),
+    scene('S3', 'Rain', 'It rained all day.'),
+    scene('S4', 'Breakfast', 'They ate eggs.'),
+  ];
+  assert.equal(R.directHit(list, '채 골골댐으로 완성되지 못한 소리가 방을 울렸다.'), null, '"못한" and "방을" say nothing');
+  assert.equal(R.directHit(list, '"하은 가게 어땠어?"', { names: new Set(['하은']) })?.id, 'S2', 'a known name and a word');
+  assert.equal(R.directHit(list, '"하은 가게 어땠어?"'), null, 'without the name list "하은" looks like a letter and an ending');
+  const old = [{ number: 3, content: '"그 방을 못한 채로 넘겼어."', sentences: ['"그 방을 못한 채로 넘겼어."'] }, ...Array.from({ length: 9 }, (_, i) => ({ number: 10 + i, content: `"평범한 날 ${i}."`, sentences: [`"평범한 날 ${i}."`] }))];
+  assert.deepEqual(R.rawHits(old, '못한 소리가 방을 울렸다.'), [], 'nor an old passage');
 });
 
 test('the chat\'s everyday words are counted among the messages in their own letters, and left out', () => {

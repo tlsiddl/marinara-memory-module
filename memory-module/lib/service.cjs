@@ -3253,6 +3253,15 @@ function memoryFooter(style) {
 
 /** Upper limit for everything {{기억}} puts in (characters). The parts that matter for the next reply are kept first. */
 const MEMORY_MAX_CHARS = Number(process.env.MEMORY_MODULE_MAX_CHARS) || 40_000;
+/**
+ * The whole memory's size ("기억 칸 전체 크기", 모든 방 공통): one of these, chosen in the settings; else the server's
+ * MEMORY_MODULE_MAX_CHARS, else 40,000. Every section shares it, so a smaller one makes every reply's input smaller.
+ */
+const MEMORY_CHAR_CHOICES = [40000, 30000, 25000, 20000];
+function memoryMaxChars() {
+  const chosen = Number(settings().memoryChars);
+  return MEMORY_CHAR_CHOICES.includes(chosen) ? chosen : MEMORY_MAX_CHARS;
+}
 
 /** Lines of a block, dropped from the top (the oldest) until it fits; the heading line stays. */
 function fitBlock(text, max) {
@@ -3959,7 +3968,8 @@ function renderLedgerBody(chatId) {
   let { text } = T.translateText(source, target, lookup, { names });
   // Translated text can come out longer than the original (English takes more letters than Korean): the memory is
   // chosen again with less room so the translation still fits the same limit, instead of being cut at the end.
-  if (text.length > MEMORY_MAX_CHARS) {
+  const max = memoryMaxChars();
+  if (text.length > max) {
     // The opening and closing instructions are the same in every language; only the rest grows.
     const style = settings().recallStyle;
     const fixed = memoryHeader(style).length + memoryFooter(style).length + 40;
@@ -3968,13 +3978,13 @@ function renderLedgerBody(chatId) {
       // A first guess from how much it grew; then a few steps toward the room that is both not empty (too little
       // room leaves nothing but the instructions out) and fits once translated.
       const STEP = 400;
-      let budget = Math.floor(fixed + ((MEMORY_MAX_CHARS - fixed) / grows) * 0.97);
+      let budget = Math.floor(fixed + ((max - fixed) / grows) * 0.97);
       let best = null;
-      for (let tries = 0; tries < 24 && budget > 0 && budget <= MEMORY_MAX_CHARS; tries++) {
+      for (let tries = 0; tries < 24 && budget > 0 && budget <= max; tries++) {
         const smaller = renderMemorySource(chatId, budget);
         if (!smaller) { if (best) break; budget += STEP; continue; }
         const done = T.translateText(smaller, target, lookup, { names }).text;
-        if (done.length <= MEMORY_MAX_CHARS) { best = done; if (tries) break; budget += STEP; continue; }
+        if (done.length <= max) { best = done; if (tries) break; budget += STEP; continue; }
         if (best) break;
         budget -= STEP;
       }
@@ -3999,7 +4009,7 @@ function renderLedgerBody(chatId) {
   );
 }
 
-function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
+function renderMemorySource(chatId, maxChars = memoryMaxChars(), trace = null) {
   if (!chatEnabled(chatId)) return '';
   // A ledger that must be read again from the start (an old message changed past what can be undone) only gives
   // what it learned before that message; with no such point known, none of it goes in until it is read again.
@@ -4030,6 +4040,7 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
   const lead = [];
   const story = [];
   let linesText = '';
+  let renderNote = null;
   if (scenes && room > 500) {
     const firstInside = windows.get(chatId) ?? scenes.window?.firstInside ?? null;
     const npc = settings().chats?.[chatId]?.organize?.npcCoverage === 'expanded';
@@ -4056,7 +4067,15 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const leftOutFacts = [...prefs.excluded].filter((id) => id[0] === 'F');
     if (leftOutFacts.length) hideFacts = new Set([...(hideFacts || []), ...leftOutFacts]);
     if (trace) trace.over = { scenes: [], chapters: [], facts: [] };
-    const overview = S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, brief: detail.briefOverview || 0, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null });
+    // A scene recalled below loses its one-line summary here (it would be said twice); if it then finds no room
+    // below after all, the overview is made again with its summary (a little over the room then, rather than lost).
+    const overviewWith = (toldBelow) => {
+      if (trace) trace.over = { scenes: [], chapters: [], facts: [] };
+      return S.renderScenes(scenes, firstInside, { maxChars: Math.floor(9000 * scale), factChars: Math.floor(4500 * scale), chapterChars: Math.floor(chapterChars * scale), query, today, npc, present: lastScenePeople(scenes), hideFacts, skipScenes: hidden, skipChapters: prefs.excluded, brief: detail.briefOverview || 0, pin: { chapters: only('C'), facts: only('F') }, trace: trace?.over || null, toldBelow });
+    };
+    // Only the chosen scenes (the scene right after one is told only when room is left, so it often is not).
+    const toldBelow = new Set(picks.filter((p) => !p.next).map((p) => p.id));
+    let overview = overviewWith(toldBelow);
     if (overview) {
       lead.push(overview);
       room -= overview.length + 2;
@@ -4065,7 +4084,18 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
     const sceneAt = (n) => scenes.scenes.find((s) => s.start <= n && n <= s.end)?.id || null;
     const after = (scene) => [...(ledger ? L.afterLines(ledger, scene, sceneAt) : []), ...S.lineNowFor(scenes, scene)];
     linesText = S.linesBlock(scenes, { also: picks.map((p) => p.id) });
-    const recalled = room > 500 ? R.renderRecalled(scenes, picks, { maxChars: Math.min(amount.sceneChars, room), npc, after, detailed: detail.detailed ?? Infinity, trace: trace ? (trace.recalled = []) : null }) : '';
+    const shown = [];
+    const skipped = [];
+    const sceneRoom = Math.min(amount.sceneChars, room);
+    const recalled = room > 500 ? R.renderRecalled(scenes, picks, { maxChars: sceneRoom, npc, after, detailed: detail.detailed ?? Infinity, trace: shown, skipped }) : '';
+    if (trace) trace.recalled = shown;
+    const shownIds = new Set(shown.map((p) => p.id));
+    if ([...toldBelow].some((id) => !shownIds.has(id))) {
+      const again = overviewWith(new Set([...toldBelow].filter((id) => shownIds.has(id))));
+      const at = lead.indexOf(overview);
+      if (at >= 0 && again) { room -= again.length - overview.length; lead[at] = again; overview = again; }
+    }
+    renderNote = { at: new Date().toISOString(), room: sceneRoom, recalledChars: recalled.length, shown: shown.map((p) => p.id), skipped, notOffered: basePicks.filter((p) => !picks.includes(p)).map((p) => p.id) };
     if (recalled) {
       story.push(recalled);
       room -= recalled.length + 2;
@@ -4119,7 +4149,9 @@ function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
   const parts = [...lead, planBlock, openBlock, linesText, trackersLine, calls, ...now.filter((x) => x !== trackersLine), ...story, routineBlock].filter(Boolean);
   if (!parts.length) return '';
   const body = parts.join('\n\n');
-  return `${memoryHeader(style, body, { planAnswers: answers })}\n\n${body}\n\n${footer}`;
+  const text = `${memoryHeader(style, body, { planAnswers: answers })}\n\n${body}\n\n${footer}`;
+  if (renderNote) noteRecallRender(chatId, { ...renderNote, memoryChars: text.length });
+  return text;
 }
 
 /**
@@ -4133,7 +4165,7 @@ function recallReport(chatId) {
   const prefs = activePrefs(chatId, scenes);
   const out = { sections: [], marks: [] };
   const trace = {};
-  if (scenes || ledger) renderMemorySource(chatId, MEMORY_MAX_CHARS, trace);
+  if (scenes || ledger) renderMemorySource(chatId, memoryMaxChars(), trace);
   const query = turnQuery.get(chatId) || '';
   const recall = recalls.get(chatId);
   const here = scenes ? lastScenePeople(scenes) : [];
@@ -4718,6 +4750,12 @@ async function routes(app) {
     saveSettings({ ...settings(), chapterLength: length });
     return { length };
   }));
+  app.post('/settings/memory-chars', guard(async (req) => {
+    const chars = Number(req.body?.chars);
+    if (!MEMORY_CHAR_CHOICES.includes(chars)) throw Error('기억 칸 전체 크기는 40000, 30000, 25000, 20000 중 하나여야 합니다.');
+    saveSettings({ ...settings(), memoryChars: chars });
+    return { chars };
+  }));
   app.post('/settings/recall-amount', guard(async (req) => {
     const amount = String(req.body?.amount || '').trim();
     if (!RECALL_AMOUNTS[amount]) throw Error('회상 양은 less, normal, more 중 하나여야 합니다.');
@@ -4916,6 +4954,7 @@ async function routes(app) {
   }));
   app.get('/chats/:id/threads', guard(async (req) => ({ threads: loadLedger(safeChatId(req.params.id))?.threads || [] })));
   app.get('/chats/:id/attribution-log', guard(async (req) => ({ runs: loadAttributionLog(safeChatId(req.params.id)).runs })));
+  app.get('/chats/:id/recall-log', guard(async (req) => ({ runs: loadRecallLog(safeChatId(req.params.id)).runs })));
   app.get('/chats/:id/selected-memories', guard(async (req) => {
     const chatId = safeChatId(req.params.id);
     return { items: fs.existsSync(selectedFile(chatId)) ? selectedForView(chatId, await chatMessages(chatId)) : [] };
@@ -6323,7 +6362,81 @@ async function recallBeforeReply(chatId, view, userMessage) {
   const entry = await computeRecall(chatId, store, view, userMessage, { mode, firstInside, list });
   entry.key = key;
   recalls.set(chatId, entry);
+  saveRecallLog(chatId, entry);
   if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.error ? `; ${entry.error}` : ''}`);
+}
+
+/**
+ * The last few recalls of each room, kept on disk so they can be looked at after the next reply or a restart
+ * (the one in memory is only the newest): what was searched for, the closest scenes by meaning with their scores,
+ * the memory model's own answer, the word hit with its score, what was picked, and, once the memory text is made,
+ * which picks went in and which were left out for want of room. Only the newest RECALL_LOG_KEEP are kept, each cut
+ * to about RECALL_LOG_BYTES, so the file never grows past a few hundred KB.
+ */
+const recallLogFile = (chatId) => path.join(CHAT_DIR, `${safeChatId(chatId)}.recall-log.json`);
+const RECALL_LOG_KEEP = 10;
+const RECALL_LOG_BYTES = 16000;
+function loadRecallLog(chatId) {
+  const data = readJsonMemo(recallLogFile(chatId), null, { replaceable: true });
+  return data && data.version === 1 && Array.isArray(data.runs) ? data : { version: 1, runs: [] };
+}
+/** One recall as kept on disk: plain values only, long texts cut, and cut further when it is still too big. */
+function recallLogRecord(entry) {
+  const cut = (s, n) => (s == null ? null : String(s).slice(0, n));
+  const record = {
+    at: entry.at, key: entry.key || null, mode: entry.mode, used: entry.used, ms: entry.ms, error: entry.error || null, semanticError: entry.semanticError || null,
+    query: entry.query || null,
+    queries: (entry.queries || []).map((q) => cut(q, 300)),
+    ranking: entry.ranking || [],
+    pointed: (entry.pointed || []).map((x) => ({ id: x.id, text: cut(x.text, 120) })),
+    modelReply: cut(entry.modelReply, 2000),
+    picks: (entry.picks || []).map((p) => ({ id: p.id, why: cut(p.why, 160), ...(p.sure ? { sure: p.sure } : {}), ...(p.follow ? { follow: true, from: p.from } : {}), ...(p.next ? { next: true } : {}) })),
+    direct: entry.direct || null,
+    raw: (entry.raw || []).map((x) => ({ number: x.number, hits: x.hits })),
+  };
+  for (const drop of ['modelReply', 'queries', 'ranking']) {
+    if (JSON.stringify(record).length <= RECALL_LOG_BYTES) break;
+    record[drop] = drop === 'modelReply' ? cut(record.modelReply, 300) : record[drop].slice(0, 5);
+  }
+  return record;
+}
+function saveRecallLog(chatId, entry) {
+  try {
+    const stored = loadRecallLog(chatId);
+    writeJson(recallLogFile(chatId), { version: 1, runs: [recallLogRecord(entry), ...stored.runs.filter((r) => !entry.key || r.key !== entry.key)].slice(0, RECALL_LOG_KEEP) });
+  } catch (error) {
+    log(`chat ${chatId}: could not keep the recall record (${error?.message || error})`);
+  }
+}
+/** How the newest recall was used in the memory text (what went in, what did not fit); written only when it changes. */
+function noteRecallRender(chatId, render) {
+  try {
+    const key = recalls.get(chatId)?.key;
+    const stored = loadRecallLog(chatId);
+    const run = stored.runs[0];
+    if (!key || !run || run.key !== key) return;
+    const { at: _at, ...was } = run.render || {};
+    const { at: _now, ...now } = render;
+    if (JSON.stringify(was) === JSON.stringify(now)) return;
+    writeJson(recallLogFile(chatId), { version: 1, runs: [{ ...run, render }, ...stored.runs.slice(1)] });
+  } catch (error) {
+    log(`chat ${chatId}: could not keep the recall record (${error?.message || error})`);
+  }
+}
+
+/**
+ * The people's names of a room, lowercased, for the word searches: a two-letter name ("하은") still counts as a word
+ * there. A three-letter Korean name also gives its given name ("오성호" → "성호"), the way people say it.
+ */
+function recallNames(store) {
+  const out = new Set();
+  for (const name of [...S.castOf(store || {}), ...(store?.personas || [])]) {
+    for (const part of String(name || '').toLowerCase().split(/[\s()]+/).filter(Boolean)) {
+      out.add(part);
+      if (/^[가-힣]{3}$/.test(part)) out.add(part.slice(1));
+    }
+  }
+  return out;
 }
 
 /**
@@ -6359,9 +6472,12 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
     if (index && Object.keys(index.items).length && left() > 1000) {
       try {
         const texts = V.queryTexts(recent, userMessage);
+        entry.queries = texts;
         queries = await embedTexts(texts, 'query', AbortSignal.timeout(Math.min(QUERY_TIMEOUT_MS, left())));
         ranking = V.nearest(index, queries, list, list.length);
         entry.semantic = ranking.slice(0, 6);
+        // For the recall record: the first twenty by meaning, so a scene that was close but not picked can be found.
+        entry.ranking = ranking.slice(0, 20).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, ...(x.strong ? { strong: true } : {}) }));
         // A sentence that points back ("하준이 얘기했듯…", "그때 말했잖아") gets the scene closest to it on its own.
         entry.pointed = [];
         texts.forEach((t, i) => {
@@ -6386,6 +6502,7 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
         const model = await memoryModel();
         model.signal = AbortSignal.timeout(Math.max(1000, left()));
         const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick(), why: reasons || recallReason() }), { maxTokens: 600 });
+        entry.modelReply = String(reply || '').slice(0, 2000);
         const parsed = L.parseJsonObject(reply);
         if (!parsed) throw Error('기억 모델의 답을 읽지 못했습니다');
         entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr, pick: recallPick(), latest: R.latestUser(recent, userMessage).text });
@@ -6404,7 +6521,9 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
     // The closest scene in meaning, when it clearly stands out, fills a free place (it never pushes out a pick).
     const strong = (entry.semantic || []).find((x) => x.strong && !entry.picks.some((p) => p.id === x.id));
     if (strong && entry.picks.length < R.MAX_PICKS) entry.picks.push({ id: strong.id, why: '뜻이 가까움(임베딩)' });
-    const latest = R.latestUser(recent, userMessage).text;
+    const turn = R.latestUser(recent, userMessage);
+    const latest = turn.text;
+    entry.query = { text: latest.slice(-600), continued: !!turn.continued };
     // Scenes a back-pointing sentence found come first; a rare-word hit only fills a free place
     // (a word like "냉장고" said about what is happening now is no reason to push out the model's choice).
     for (const x of [...(entry.pointed || [])].reverse()) {
@@ -6412,11 +6531,14 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
     }
     // The chat's everyday words (word endings, a name said every turn) are no reason for either of these.
     const common = chatCommonWords(chatId, view);
-    const wordHit = recallDetail().noDirect ? null : R.directHit(list, latest, { tr, common });
+    const names = recallNames(store);
+    // The word searches are for what the user names; a reply's own long text (a turn with no new message) shares
+    // some rare word with almost any scene, so they stay out then.
+    const wordHit = recallDetail().noDirect || turn.continued ? null : R.directHit(list, latest, { tr, common, names });
     if (wordHit && entry.picks.length < R.MAX_PICKS && !entry.picks.some((p) => p.id === wordHit.id)) entry.picks.push({ id: wordHit.id, why: `방금 메시지의 낱말(${wordHit.hits.slice(0, 3).join(', ')})이 이 장면에 있음` });
     // Lines from old messages (outside the window) that the newest message names, for details a summary dropped.
-    entry.raw = R.rawHits(view.filter((m) => !m.ooc && firstInside != null && m.number < firstInside), latest, { common });
-    if (wordHit) entry.direct = { id: wordHit.id, hits: wordHit.hits.slice(0, 5) };
+    entry.raw = turn.continued ? [] : R.rawHits(view.filter((m) => !m.ooc && firstInside != null && m.number < firstInside), latest, { common, names });
+    if (wordHit) entry.direct = { id: wordHit.id, hits: wordHit.hits.slice(0, 5), score: Math.round(wordHit.score * 100) / 100 };
     // What came of a recalled scene later (its real reason, who heard of it) comes along with it.
     entry.picks = R.withFollowUps(store, entry.picks, list);
   }
@@ -6536,7 +6658,7 @@ function attach(app) {
   log('admin API ready at /api/memory-module');
 }
 
-module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
+module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, memoryMaxChars, recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
 
 
 
