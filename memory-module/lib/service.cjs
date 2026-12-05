@@ -1925,6 +1925,16 @@ function loadUsage() {
 /** The day as the server's clock has it ("2026-11-11"). */
 const usageDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 /**
+ * The input tokens a call got from the provider's prompt cache, as Marinara passes them on (cachedPromptTokens), or as
+ * an OpenAI-style (prompt_tokens_details.cached_tokens) or DeepSeek-style (prompt_cache_hit_tokens) answer has them;
+ * null when the answer does not say.
+ */
+function cachedTokens(usage) {
+  const n = Number(usage?.cachedPromptTokens ?? usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens ?? usage?.cache_read_input_tokens ?? NaN);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
  * One model call of the memory's own (organizing, checks, translation): counted per day. Tokens are the provider's
  * when it reports them, else estimated from the letters (marked as estimated).
  */
@@ -1939,6 +1949,12 @@ function noteUsage(inChars, outChars, reported = null) {
     day.input += est ? Math.round(inChars / 2.5) : input;
     day.output += est ? Math.round(outChars / 2.5) : output;
     if (est) day.estimated++;
+    // Input the provider served from its prompt cache, when it says so (calls that said: cacheReported).
+    const cached = cachedTokens(reported);
+    if (cached != null) {
+      day.cached = (day.cached || 0) + cached;
+      day.cacheReported = (day.cacheReported || 0) + 1;
+    }
     const keep = Object.keys(u.days).sort().slice(-USAGE_DAYS);
     u.days = Object.fromEntries(keep.map((k) => [k, u.days[k]]));
     clearTimeout(usageTimer);
@@ -1950,7 +1966,7 @@ function noteUsage(inChars, outChars, reported = null) {
 function usageSummary() {
   const u = loadUsage();
   const today = u.days[usageDay()] || { calls: 0, input: 0, output: 0, estimated: 0 };
-  const week = Object.entries(u.days).filter(([k]) => k >= usageDay(new Date(Date.now() - 6 * 86400000))).reduce((a, [, d]) => ({ calls: a.calls + d.calls, input: a.input + d.input, output: a.output + d.output, estimated: a.estimated + d.estimated }), { calls: 0, input: 0, output: 0, estimated: 0 });
+  const week = Object.entries(u.days).filter(([k]) => k >= usageDay(new Date(Date.now() - 6 * 86400000))).reduce((a, [, d]) => ({ calls: a.calls + d.calls, input: a.input + d.input, output: a.output + d.output, estimated: a.estimated + d.estimated, cached: a.cached + (d.cached || 0), cacheReported: a.cacheReported + (d.cacheReported || 0) }), { calls: 0, input: 0, output: 0, estimated: 0, cached: 0, cacheReported: 0 });
   return { today, week, days: u.days };
 }
 
@@ -1980,6 +1996,8 @@ async function askModel(model, messages, { maxTokens = 4096 } = {}) {
   }
   content = reply?.content;
   noteUsage(inChars, String(content ?? '').length, reply?.usage || null);
+  // The last call's tokens, for a caller that keeps a record of its own (the recall record).
+  model.lastUsage = reply?.usage || null;
   if (!String(content ?? '').trim()) {
     throw Error(`모델(${model.name || model.model || '기억용 연결'})이 빈 답을 보냈습니다. 생각(추론) 모드가 켜진 모델은 생각하느라 답 쓸 자리를 다 쓰는 경우가 있습니다. 연결 설정에서 생각 모드를 끄거나 다른 모델을 골라 주세요.`);
   }
@@ -6393,6 +6411,7 @@ function recallLogRecord(entry) {
     picks: (entry.picks || []).map((p) => ({ id: p.id, why: cut(p.why, 160), ...(p.sure ? { sure: p.sure } : {}), ...(p.follow ? { follow: true, from: p.from } : {}), ...(p.next ? { next: true } : {}) })),
     direct: entry.direct || null,
     raw: (entry.raw || []).map((x) => ({ number: x.number, hits: x.hits })),
+    usage: entry.usage || null,
   };
   for (const drop of ['modelReply', 'queries', 'ranking']) {
     if (JSON.stringify(record).length <= RECALL_LOG_BYTES) break;
@@ -6503,6 +6522,8 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
         model.signal = AbortSignal.timeout(Math.max(1000, left()));
         const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick(), why: reasons || recallReason() }), { maxTokens: 600 });
         entry.modelReply = String(reply || '').slice(0, 2000);
+        const u = model.lastUsage;
+        if (u) entry.usage = { prompt: Number(u.promptTokens ?? u.prompt_tokens ?? NaN) || null, cached: cachedTokens(u), output: Number(u.completionTokens ?? u.completion_tokens ?? NaN) || null };
         const parsed = L.parseJsonObject(reply);
         if (!parsed) throw Error('기억 모델의 답을 읽지 못했습니다');
         entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr, pick: recallPick(), latest: R.latestUser(recent, userMessage).text });
@@ -6658,7 +6679,7 @@ function attach(app) {
   log('admin API ready at /api/memory-module');
 }
 
-module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, memoryMaxChars, recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
+module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, memoryMaxChars, cachedTokens, loadUsage: () => loadUsage(), recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
 
 
 

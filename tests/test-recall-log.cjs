@@ -122,3 +122,19 @@ test('the whole memory size is the one chosen in the settings, else the server d
     X.saveSettings(before);
   }
 });
+
+test('the tokens a provider served from its prompt cache are counted when it says, and kept on the call', async () => {
+  assert.equal(X.cachedTokens({ promptTokens: 9000, cachedPromptTokens: 8000 }), 8000, 'as Marinara passes it on');
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000, prompt_tokens_details: { cached_tokens: 7000 } }), 7000);
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000, prompt_cache_hit_tokens: 6000 }), 6000, 'DeepSeek style');
+  assert.equal(X.cachedTokens({ prompt_tokens: 9000 }), null, 'not said: unknown, not zero');
+  assert.equal(X.cachedTokens({ cachedPromptTokens: 0 }), 0);
+  const model = { name: 't', model: 'm', provider: { chatComplete: async () => ({ content: '{"recall":[]}', usage: { promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 900 } }) } };
+  const before = JSON.parse(JSON.stringify(X.loadUsage().days));
+  await X.askModel(model, [{ role: 'system', content: 'x' }, { role: 'user', content: 'y' }], { maxTokens: 50 });
+  assert.equal(model.lastUsage.cachedPromptTokens, 900);
+  const day = Object.values(X.loadUsage().days).at(-1);
+  const was = Object.values(before).at(-1) || {};
+  assert.equal((day.cached || 0) - (was.cached || 0), 900);
+  assert.equal((day.cacheReported || 0) - (was.cacheReported || 0), 1);
+});
