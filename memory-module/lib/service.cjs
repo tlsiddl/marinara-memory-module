@@ -3978,6 +3978,7 @@ function renderLedger(chatId) {
 function renderLedgerBody(chatId) {
   const source = renderMemorySource(chatId);
   if (!source) return '';
+  let note = renderNotes.get(chatId);
   const target = memoryLanguage(chatId);
   const lookup = translationLookup(chatId, target);
   // People named as the memory's lines name them (Latin names in an English memory).
@@ -3998,17 +3999,19 @@ function renderLedgerBody(chatId) {
       const STEP = 400;
       let budget = Math.floor(fixed + ((max - fixed) / grows) * 0.97);
       let best = null;
+      let bestNote = null;
       for (let tries = 0; tries < 24 && budget > 0 && budget <= max; tries++) {
         const smaller = renderMemorySource(chatId, budget);
         if (!smaller) { if (best) break; budget += STEP; continue; }
         const done = T.translateText(smaller, target, lookup, { names }).text;
-        if (done.length <= max) { best = done; if (tries) break; budget += STEP; continue; }
+        if (done.length <= max) { best = done; bestNote = renderNotes.get(chatId); if (tries) break; budget += STEP; continue; }
         if (best) break;
         budget -= STEP;
       }
-      if (best) text = best;
+      if (best) { text = best; note = bestNote; }
     }
   }
+  if (note) noteRecallRender(chatId, note);
   // The section headings the header names, in the memory's language like the sections themselves.
   const head = text.indexOf('\n\n');
   if (head > 0) {
@@ -4168,9 +4171,12 @@ function renderMemorySource(chatId, maxChars = memoryMaxChars(), trace = null) {
   if (!parts.length) return '';
   const body = parts.join('\n\n');
   const text = `${memoryHeader(style, body, { planAnswers: answers })}\n\n${body}\n\n${footer}`;
-  if (renderNote) noteRecallRender(chatId, { ...renderNote, memoryChars: text.length });
+  // Only kept here: a render made to try a size is not the one sent, so the note is written by the render that is sent.
+  renderNotes.set(chatId, renderNote ? { ...renderNote, memoryChars: text.length } : null);
   return text;
 }
+/** The note of the newest render of each room (see renderLedgerBody, which writes the one that goes into the reply). */
+const renderNotes = new Map();
 
 /**
  * Why each memory in the next reply was chosen (회상 이유), as side data for the 주입 확인 screen. The text that goes

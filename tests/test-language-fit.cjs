@@ -38,3 +38,24 @@ test('English that comes out much longer still fits the limit and keeps its endi
   const korean = body.split('\n').filter((l) => /[가-힣]{2}/.test(l) && !/^\[(Memory:|End of memory)/.test(l));
   assert.deepEqual(korean, [], 'every line chosen has its translation');
 });
+
+test('the recall note is written once, by the render that goes into the reply, not by the sizes tried', () => {
+  // The room above: English much longer than the Korean, so smaller sizes are tried before one fits.
+  const entry = { at: '2026-01-01T00:00:00Z', key: 'turn-1', mode: 'model', used: 'model', ms: 10, picks: [{ id: 'S150', why: '이유' }, { id: 'S20', why: '이유' }], query: { text: '바다', continued: false } };
+  X.saveRecallLog('big', entry);
+  X.recalls.set('big', entry);
+  const file = path.join(process.env.DATA_DIR, 'memory-module', 'chats', 'big.recall-log.json');
+  X.renderMemorySource('big');
+  assert.equal(X.loadRecallLog('big').runs[0].render, undefined, 'a render alone writes nothing');
+  X.renderLedger('big');
+  const note = X.loadRecallLog('big').runs[0].render;
+  assert.ok(note, 'the render sent wrote its note');
+  assert.ok(note.memoryChars < X.renderMemorySource('big').length, `the note is of the smaller render that was sent (${note.memoryChars})`);
+  // The same reply rendered again changes nothing, so the file is not written again.
+  const before = fs.statSync(file).mtimeMs;
+  const text = fs.readFileSync(file, 'utf8');
+  X.renderLedger('big');
+  X.renderLedger('big');
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.equal(fs.statSync(file).mtimeMs, before);
+});
