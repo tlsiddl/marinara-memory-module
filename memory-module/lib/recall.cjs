@@ -554,32 +554,39 @@ function renderBrief(scene) {
  * after(scene): lines on how what began in that scene went on ("→ 그 뒤: …"), so an old scene is not read as now.
  * The chapter it falls in is named, so the reply model can place it in the story so far.
  *
- * The chosen scenes (and what came of them later) go in first, in order; one too long for the room left is skipped and
- * the next one is tried (it used to end the list, so one long scene kept out every scene after it). The scene right
- * after a chosen one (told briefly) only takes room the chosen scenes left: it never pushes a chosen scene out.
- * skipped: each pick left out for want of room, with the size it needed.
+ * The chosen scenes (and what came of them later) go in first, in order; one too long for the room left goes in told
+ * briefly (its summary and two main events), and only when even that does not fit is it skipped and the next one tried
+ * (it used to end the list, so one long scene kept out every scene after it). The scene right after a chosen one (told
+ * briefly) only takes room the chosen scenes left: it never pushes a chosen scene out.
+ * skipped: each pick left out or shortened for want of room, with the size it needed (`shortened`: went in briefly).
  */
 function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null, detailed = Infinity, skipped = null } = {}) {
   const taken = new Map();
   let used = 0;
   let count = 0;
-  const blockFor = (pick) => {
+  const blockFor = (pick, short = false) => {
     const index = store.scenes.findIndex((s) => s.id === pick.id);
     if (index < 0) return null;
     const scene = store.scenes[index];
     const chapter = (store.chapters || []).find((c) => !c.stale && c.scenes.includes(scene.id));
-    const brief = pick.next || (count >= detailed && !pick.pinned);
+    const brief = short || pick.next || (count >= detailed && !pick.pinned);
     const body = brief ? renderBrief(scene) : [S.renderExpanded(scene, index, store.personas || [], S.castOf(store), { npc }), ...(typeof after === 'function' ? after(scene) : [])].join('\n');
     const where = chapter ? `(${chapter.id} 시기)\n` : '';
     const head = pick.next ? `(${pick.from} 바로 다음 장면: 그 뒤 실제로 일어난 일)` : `(${pick.from}에 이어진 장면)`;
     return pick.follow ? `${head}\n${where}${body}` : `${where}${body}`;
   };
   const tryAdd = (pick) => {
-    const block = blockFor(pick);
+    let block = blockFor(pick);
     if (block == null) return;
     if (used + block.length > maxChars) {
-      skipped?.push({ id: pick.id, chars: block.length, ...(pick.next ? { next: true } : {}) });
-      return;
+      const full = block.length;
+      const short = pick.next ? null : blockFor(pick, true);
+      if (!short || used + short.length > maxChars) {
+        skipped?.push({ id: pick.id, chars: full, ...(pick.next ? { next: true } : {}) });
+        return;
+      }
+      skipped?.push({ id: pick.id, chars: full, shortened: short.length });
+      block = short;
     }
     taken.set(pick, block);
     used += block.length;

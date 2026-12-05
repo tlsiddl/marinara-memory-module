@@ -69,6 +69,23 @@ test('a scene that does not fit is skipped and the next one is tried; the scene 
   assert.deepEqual(roomy.map((p) => p.id), ['S1', 'S2', 'S3', 'S5']);
 });
 
+test('a chosen scene too long for the room left goes in briefly before it is skipped', () => {
+  // S3 is long by its events and lines; told briefly it is its summary and two main events.
+  const long = { ...sceneOf('S3', 10), events: Array.from({ length: 8 }, (_, i) => ({ text: `S3 사건 ${i} ${'나'.repeat(150)}`, importance: 'major', quotes: [{ number: 1, sentence: i, text: `"대사 ${i} ${'다'.repeat(80)}"`, by: '도윤', to: '서아' }] })) };
+  const store = { ...S.emptyStore(), scenes: [sceneOf('S1', 900), sceneOf('S2', 600), long, sceneOf('S4', 300), sceneOf('S5', 300)] };
+  const picks = [{ id: 'S1' }, { id: 'S3' }, { id: 'S5' }];
+  const shown = [];
+  const skipped = [];
+  const text = R.renderRecalled(store, picks, { maxChars: 2000, trace: shown, skipped });
+  assert.deepEqual(shown.map((p) => p.id), ['S1', 'S3', 'S5']);
+  assert.equal(skipped.length, 1);
+  assert.equal(skipped[0].id, 'S3');
+  assert.ok(skipped[0].shortened < skipped[0].chars, JSON.stringify(skipped));
+  assert.match(text, /S3 사건 0/);
+  assert.doesNotMatch(text, /S3 사건 2|대사 0/, 'told briefly: two main events, no lines');
+  assert.ok(text.length <= 2000 + 40);
+});
+
 test('a reply asked for with no new message searches from the end of the reply before, not the old user message', () => {
   const recent = [
     { role: 'user', speaker: '서아', content: '채 다 웃지도 못한 소리가 방을 울렸다.' },
