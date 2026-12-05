@@ -108,3 +108,17 @@ test('the names of a room count as words, a three-letter name also by its given 
   const names = X.recallNames({ ...S.emptyStore(), cast: ['오성호', '하은'], personas: ['Mina Park'] });
   for (const n of ['오성호', '성호', '하은', 'mina', 'park']) assert.ok(names.has(n), n);
 });
+
+test('the whole memory size is the one chosen in the settings, else the server default', () => {
+  const before = X.settings();
+  try {
+    X.saveSettings({ ...before, memoryChars: 25000 });
+    assert.equal(X.memoryMaxChars(), 25000);
+    X.saveSettings({ ...before, memoryChars: 12345 });
+    assert.equal(X.memoryMaxChars(), 40000, 'a size that is not offered is not used');
+    X.saveSettings({ ...before, memoryChars: undefined });
+    assert.equal(X.memoryMaxChars(), 40000);
+  } finally {
+    X.saveSettings(before);
+  }
+});

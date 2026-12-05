@@ -3253,6 +3253,15 @@ function memoryFooter(style) {
 
 /** Upper limit for everything {{기억}} puts in (characters). The parts that matter for the next reply are kept first. */
 const MEMORY_MAX_CHARS = Number(process.env.MEMORY_MODULE_MAX_CHARS) || 40_000;
+/**
+ * The whole memory's size ("기억 칸 전체 크기", 모든 방 공통): one of these, chosen in the settings; else the server's
+ * MEMORY_MODULE_MAX_CHARS, else 40,000. Every section shares it, so a smaller one makes every reply's input smaller.
+ */
+const MEMORY_CHAR_CHOICES = [40000, 30000, 25000, 20000];
+function memoryMaxChars() {
+  const chosen = Number(settings().memoryChars);
+  return MEMORY_CHAR_CHOICES.includes(chosen) ? chosen : MEMORY_MAX_CHARS;
+}
 
 /** Lines of a block, dropped from the top (the oldest) until it fits; the heading line stays. */
 function fitBlock(text, max) {
@@ -3959,7 +3968,8 @@ function renderLedgerBody(chatId) {
   let { text } = T.translateText(source, target, lookup, { names });
   // Translated text can come out longer than the original (English takes more letters than Korean): the memory is
   // chosen again with less room so the translation still fits the same limit, instead of being cut at the end.
-  if (text.length > MEMORY_MAX_CHARS) {
+  const max = memoryMaxChars();
+  if (text.length > max) {
     // The opening and closing instructions are the same in every language; only the rest grows.
     const style = settings().recallStyle;
     const fixed = memoryHeader(style).length + memoryFooter(style).length + 40;
@@ -3968,13 +3978,13 @@ function renderLedgerBody(chatId) {
       // A first guess from how much it grew; then a few steps toward the room that is both not empty (too little
       // room leaves nothing but the instructions out) and fits once translated.
       const STEP = 400;
-      let budget = Math.floor(fixed + ((MEMORY_MAX_CHARS - fixed) / grows) * 0.97);
+      let budget = Math.floor(fixed + ((max - fixed) / grows) * 0.97);
       let best = null;
-      for (let tries = 0; tries < 24 && budget > 0 && budget <= MEMORY_MAX_CHARS; tries++) {
+      for (let tries = 0; tries < 24 && budget > 0 && budget <= max; tries++) {
         const smaller = renderMemorySource(chatId, budget);
         if (!smaller) { if (best) break; budget += STEP; continue; }
         const done = T.translateText(smaller, target, lookup, { names }).text;
-        if (done.length <= MEMORY_MAX_CHARS) { best = done; if (tries) break; budget += STEP; continue; }
+        if (done.length <= max) { best = done; if (tries) break; budget += STEP; continue; }
         if (best) break;
         budget -= STEP;
       }
@@ -3999,7 +4009,7 @@ function renderLedgerBody(chatId) {
   );
 }
 
-function renderMemorySource(chatId, maxChars = MEMORY_MAX_CHARS, trace = null) {
+function renderMemorySource(chatId, maxChars = memoryMaxChars(), trace = null) {
   if (!chatEnabled(chatId)) return '';
   // A ledger that must be read again from the start (an old message changed past what can be undone) only gives
   // what it learned before that message; with no such point known, none of it goes in until it is read again.
@@ -4155,7 +4165,7 @@ function recallReport(chatId) {
   const prefs = activePrefs(chatId, scenes);
   const out = { sections: [], marks: [] };
   const trace = {};
-  if (scenes || ledger) renderMemorySource(chatId, MEMORY_MAX_CHARS, trace);
+  if (scenes || ledger) renderMemorySource(chatId, memoryMaxChars(), trace);
   const query = turnQuery.get(chatId) || '';
   const recall = recalls.get(chatId);
   const here = scenes ? lastScenePeople(scenes) : [];
@@ -4739,6 +4749,12 @@ async function routes(app) {
     if (!CHAPTER_LENGTHS[length]) throw Error('지난 이야기 흐름 길이는 short, normal, long, full 중 하나여야 합니다.');
     saveSettings({ ...settings(), chapterLength: length });
     return { length };
+  }));
+  app.post('/settings/memory-chars', guard(async (req) => {
+    const chars = Number(req.body?.chars);
+    if (!MEMORY_CHAR_CHOICES.includes(chars)) throw Error('기억 칸 전체 크기는 40000, 30000, 25000, 20000 중 하나여야 합니다.');
+    saveSettings({ ...settings(), memoryChars: chars });
+    return { chars };
   }));
   app.post('/settings/recall-amount', guard(async (req) => {
     const amount = String(req.body?.amount || '').trim();
@@ -6642,7 +6658,7 @@ function attach(app) {
   log('admin API ready at /api/memory-module');
 }
 
-module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
+module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, memoryMaxChars, recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
 
 
 

@@ -1997,7 +1997,13 @@
           <option value="normal" ${!serverSettings?.chapterLength || serverSettings?.chapterLength === 'normal' ? 'selected' : ''}>보통 — 4,000자 (약 2,000토큰, 기본)</option>
           <option value="long" ${serverSettings?.chapterLength === 'long' ? 'selected' : ''}>길게 — 8,000자 (약 4,000토큰)</option>
           <option value="full" ${serverSettings?.chapterLength === 'full' ? 'selected' : ''}>아주 길게 — 16,000자 (약 8,000토큰)</option></select></label>
-        <p class="hint">길수록 오래된 챕터의 요약과 세부 사항이 더 많이 들어가지만, 답변마다 그만큼 입력이 늘어납니다. 기억 전체 한도(40,000자) 안에서 나눠 씁니다.</p>
+        <p class="hint">길수록 오래된 챕터의 요약과 세부 사항이 더 많이 들어가지만, 답변마다 그만큼 입력이 늘어납니다. 아래 '기억 칸 전체 크기' 안에서 나눠 씁니다.</p>
+        <label>기억 칸 전체 크기 (모든 방 공통)<select id="setMemoryChars">
+          <option value="40000" ${!serverSettings?.memoryChars || Number(serverSettings?.memoryChars) === 40000 ? 'selected' : ''}>40,000자 (약 10,000~20,000토큰, 기본)</option>
+          <option value="30000" ${Number(serverSettings?.memoryChars) === 30000 ? 'selected' : ''}>30,000자</option>
+          <option value="25000" ${Number(serverSettings?.memoryChars) === 25000 ? 'selected' : ''}>25,000자</option>
+          <option value="20000" ${Number(serverSettings?.memoryChars) === 20000 ? 'selected' : ''}>20,000자</option></select></label>
+        <p class="hint">답변마다 들어가는 기억의 최대 길이입니다. 줄이면 입력(토큰)이 줄고, 떠오른 장면부터 덜 들어갑니다.</p>
         <label>캐릭터가 지난 일을 먼저 꺼내는 정도<select id="setRecallStyle">
           <option value="quiet" ${serverSettings?.recallStyle === 'quiet' ? 'selected' : ''}>은은하게 — 꼭 필요할 때만 살짝 (기억을 받아 적는 느낌이 들 때)</option>
           <option value="natural" ${!serverSettings?.recallStyle || serverSettings?.recallStyle === 'natural' ? 'selected' : ''}>자연스럽게 — 상황에 맞으면 묻지 않아도 먼저 꺼냄</option>
@@ -3415,6 +3421,7 @@
         const skip = root.querySelector('#setRecallSkip')?.value;
         const agree = root.querySelector('#setRecallAgree')?.value;
         const length = root.querySelector('#setChapterLength')?.value;
+        const memoryChars = root.querySelector('#setMemoryChars')?.value;
         const style = root.querySelector('#setRecallStyle')?.value;
         const attribution = root.querySelector('#setAttributionCheck')?.value;
         // Only send changed settings. These endpoints update shared server settings,
@@ -3430,6 +3437,7 @@
         if (skip && skip !== (serverSettings?.recallSkip === true ? 'on' : 'off')) changes.push(['/settings/recall-skip', { on: skip === 'on' }]);
         if (agree && agree !== (serverSettings?.recallAgree === true ? 'on' : 'off')) changes.push(['/settings/recall-agree', { on: agree === 'on' }]);
         if (length && length !== (serverSettings?.chapterLength || 'normal')) changes.push(['/settings/chapter-length', { length }]);
+        if (memoryChars && Number(memoryChars) !== Number(serverSettings?.memoryChars || 40000)) changes.push(['/settings/memory-chars', { chars: Number(memoryChars) }]);
         if (style && style !== (serverSettings?.recallStyle || 'natural')) changes.push(['/settings/recall-style', { style }]);
         if (attribution && attribution !== (serverSettings?.attributionCheck || 'default')) changes.push(['/settings/attribution-check', { mode: attribution }]);
         if (!changes.length) {
