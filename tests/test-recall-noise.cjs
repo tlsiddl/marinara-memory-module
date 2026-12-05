@@ -58,7 +58,7 @@ test('a short Korean word alone is no reason for a scene; a solid word is, and t
 
 test('two short words that are a letter and an ending are no reason for a scene; a name the room knows is', () => {
   const list = [
-    scene('S1', 'Collateral', 'Mumyeong took the warehouse.', [quote('"그 방을 못한 채로 넘겼어."')]),
+    scene('S1', 'Collateral', 'Viktor took the warehouse.', [quote('"그 방을 못한 채로 넘겼어."')]),
     scene('S2', 'The shop', 'Haeun opened the shop.', [quote('"하은 가게 열었어."')]),
     scene('S3', 'Rain', 'It rained all day.'),
     scene('S4', 'Breakfast', 'They ate eggs.'),
