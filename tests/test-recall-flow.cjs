@@ -26,11 +26,13 @@ const ROWS = Array.from({ length: 60 }, (_, i) => ({ id: `m${i + 1}`, role: i % 
 let score = 0.9;
 let asked = 0;
 let respond = null; // when set: how the model answers this time (given the call's options)
+let embedDelay = 0; // how long the meaning search takes this time
+let lastPrompt = null;
 let reply = { recall: [{ scene: 'S1', sure: 'high' }, { scene: 'S2', sure: 'mid' }, { scene: 'S38', sure: 'mid' }] };
 const provider = {
-  async chatComplete(messages, options) { asked++; if (respond) return respond(options); return { content: JSON.stringify(reply), usage: {} }; },
+  async chatComplete(messages, options) { asked++; lastPrompt = messages; if (respond) return respond(options); return { content: JSON.stringify(reply), usage: {} }; },
   // The question points along the first axis; scene n's vector leans to it less as n grows, so S1 is closest.
-  async embed(texts) { return texts.map(() => [1, 0]); },
+  async embed(texts) { if (embedDelay) await new Promise((r) => setTimeout(r, embedDelay)); return texts.map(() => [1, 0]); },
 };
 X.setEngine({
   chats: { async getById(id) { return { id, name: '방', metadata: '{}' }; }, async listMessages() { return ROWS; } },
@@ -50,6 +52,10 @@ const post = async (route, body) => {
 beforeEach(() => {
   asked = 0;
   respond = null;
+  embedDelay = 0;
+  lastPrompt = null;
+  delete process.env.MEMORY_MODULE_RECALL_SEARCH_MS;
+  X.lastSearch.clear();
   X.saveSettings({ connection: 'c1', embedding: { model: 'Qwen/Qwen3-Embedding-8B' }, recall: 'model', recallAmount: 'more', recallPick: 'mix', chats: { [CHAT]: { enabled: true } } });
   const store = { ...S.emptyStore(), scenes: SCENES };
   X.saveScenes(CHAT, store);
@@ -109,4 +115,81 @@ test('the time of the meaning search and of the memory model are kept apart', as
   assert.equal(result.used, 'model');
   assert.ok(Number.isFinite(result.steps.search) && Number.isFinite(result.steps.model), JSON.stringify(result.steps));
   assert.ok(result.steps.waited > 3000, 'the model was given what was left of the limit');
+});
+
+test('a late meaning search: the model is asked at once without it, and the search still finishes for the next turn', async () => {
+  process.env.MEMORY_MODULE_RECALL_SEARCH_MS = '300';
+  embedDelay = 900;
+  const started = Date.now();
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(asked, 1);
+  assert.ok(result.steps.search < 700, JSON.stringify(result.steps));
+  assert.ok(Date.now() - started < 900, 'the model did not wait for the search');
+  assert.equal(result.searchLate, true);
+  assert.match(result.semanticError, /0\.3초 안에 끝나지 않았습니다/);
+  assert.deepEqual(result.semantic, []);
+  assert.doesNotMatch(lastPrompt[1].content, /뜻이 가까운 장면/);
+  // It goes on in the background, and is kept for the room.
+  await new Promise((r) => setTimeout(r, 900));
+  assert.ok(X.lastSearch.get(CHAT)?.ranking.length > 10);
+});
+
+test('a late meaning search with a recent one before it: that one stands in, and the model gets its close scenes', async () => {
+  await recall(); // in time: kept as the room's last search
+  assert.ok(X.lastSearch.get(CHAT));
+  process.env.MEMORY_MODULE_RECALL_SEARCH_MS = '300';
+  // Long enough that this turn's own late search has not finished by the third ask below.
+  embedDelay = 2000;
+  asked = 0;
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(asked, 1);
+  assert.ok(result.searchReused && result.searchReused.ageMs >= 0);
+  assert.equal(result.semantic[0].id, 'S1');
+  assert.ok(result.semantic.every((x) => !x.strong), 'a stand-in adds no clearly-closest scene');
+  assert.match(lastPrompt[1].content, /## 뜻이 가까운 장면[^\n]*\n- S1 /);
+  // Too old, or from another embedding model: not used.
+  X.lastSearch.set(CHAT, { ...X.lastSearch.get(CHAT), at: Date.now() - 31 * 60_000 });
+  const old = (await recall()).result;
+  assert.equal(old.searchReused, undefined);
+  assert.deepEqual(old.semantic, []);
+  await new Promise((r) => setTimeout(r, 2000));
+});
+
+test('the time limits come from the settings (default 30 s and 5 s), and only the listed values are taken', async () => {
+  const saved = process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS;
+  delete process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS;
+  try {
+    assert.deepEqual((await recall()).result.limits, { total: 30000, search: 5000 });
+    assert.equal((await post('/settings/recall-limit', { seconds: 40 })).error, null);
+    assert.equal((await post('/settings/recall-search-limit', { seconds: 4 })).error, null);
+    assert.deepEqual((await recall()).result.limits, { total: 40000, search: 4000 });
+    assert.match((await post('/settings/recall-limit', { seconds: 33 })).error, /20, 25, 30, 40초 중 하나/);
+    assert.match((await post('/settings/recall-search-limit', { seconds: 0 })).error, /3, 4, 5, 8초 중 하나/);
+    assert.equal(X.settings().recallLimit, 40);
+  } finally {
+    process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS = saved;
+  }
+});
+
+test('the recall record counts the turns: a model pick over the old 20 seconds apart, a timeout, a late search', () => {
+  const at = '2026-12-06T00:00:00.000Z';
+  const runs = [
+    { at, mode: 'model', used: 'model', ms: 9000, picks: [] },
+    { at, mode: 'model', used: 'model', ms: 24000, picks: [], searchLate: true, searchReused: { ageMs: 1000 } },
+    { at, mode: 'model', used: 'fast', ms: 30100, picks: [], error: '30초 안에 회상이 끝나지 않아 빠른 방식으로 골랐습니다', searchLate: true },
+    { at, mode: 'model', used: 'fast', ms: 500, picks: [], error: '기억 모델의 답을 읽지 못했습니다' },
+    { at, mode: 'model', used: 'skip', ms: 400, picks: [] },
+  ];
+  runs.forEach((r, i) => X.saveRecallLog(CHAT, { ...r, key: `k${i}` }));
+  const { counts } = X.loadRecallLog(CHAT);
+  assert.deepEqual({ ...counts, since: undefined, last: undefined }, { since: undefined, last: undefined, total: 5, model: 2, modelOverOld: 1, fastTimeout: 1, fastOther: 1, skip: 1, searchLate: 2, searchReused: 1 });
+  assert.equal(counts.since, at);
+  assert.equal(X.loadRecallLog(CHAT).runs[3].overOldLimit, true);
+  // The note written after the memory is made keeps the counts.
+  X.recalls.set(CHAT, { key: 'k4' });
+  X.noteRecallRender(CHAT, { at, room: 1, recalledChars: 0, shown: [], skipped: [] });
+  assert.equal(X.loadRecallLog(CHAT).counts.total, 5);
+  assert.ok(X.loadRecallLog(CHAT).runs[0].render);
 });

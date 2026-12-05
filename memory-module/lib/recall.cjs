@@ -120,11 +120,40 @@ function tocRows(list, chapters = [], maxChars = TOC_MAX_CHARS) {
   }
   const size = () => rows.reduce((n, r) => n + (r.hidden ? 0 : r.text.length + 1), 0);
   // Oldest first: drop the event lines (keep the summary), then keep only the title, then leave just the chapter heading.
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene) Object.assign(rows[i], { text: tocLine(rows[i].scene, 'summary'), level: 'summary' });
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene) Object.assign(rows[i], { text: tocLine(rows[i].scene, true), level: 'title' });
-  for (let i = 0; size() > maxChars && i < rows.length; i++) if (rows[i].scene && rows[i].chapter) Object.assign(rows[i], { hidden: true, level: 'hidden' });
-  return { text: rows.filter((r) => !r.hidden).map((r) => r.text).join('\n'), levels: new Map(rows.filter((r) => r.scene).map((r) => [r.scene.id, r.level])) };
+  // A step stops only at a whole block of TOC_SHRINK_BLOCK scenes: a new scene at the end then leaves the table as it
+  // was (the room freed by a block holds the next few), instead of shortening one more old line every time, which
+  // changed the table a fifth of the way in and kept a model's prompt cache from reusing it.
+  // Room is also kept for the scenes still to come in this block (at the size of the last whole block's lines), so the
+  // table is shortened when a block begins, together with the move of its settled part below, and not again halfway.
+  const sceneRows = rows.filter((r) => r.scene);
+  const settled = Math.floor(sceneRows.length / TOC_SHRINK_BLOCK) * TOC_SHRINK_BLOCK;
+  const sample = settled ? sceneRows.slice(settled - TOC_SHRINK_BLOCK, settled) : sceneRows;
+  const lineSize = sample.length ? sample.reduce((n, r) => n + r.text.length + 1, 0) / sample.length : 0;
+  const limit = maxChars - Math.round((TOC_SHRINK_BLOCK - (sceneRows.length % TOC_SHRINK_BLOCK)) * lineSize);
+  const shrink = (fits, change) => {
+    let n = 0;
+    for (const row of rows) {
+      if (!row.scene || !fits(row)) continue;
+      if (n++ % TOC_SHRINK_BLOCK === 0 && size() <= limit) return;
+      change(row);
+    }
+  };
+  shrink(() => true, (r) => Object.assign(r, { text: tocLine(r.scene, 'summary'), level: 'summary' }));
+  shrink(() => true, (r) => Object.assign(r, { text: tocLine(r.scene, true), level: 'title' }));
+  shrink((r) => !!r.chapter, (r) => Object.assign(r, { hidden: true, level: 'hidden' }));
+  // The settled part: every row before the newest unfinished block of scenes. It changes only when a block fills, a
+  // block is shortened or a chapter is made, so it can sit in a message of its own that stays the same from turn to turn.
+  let cut = rows.length;
+  for (let i = 0, n = 0; i < rows.length; i++) if (rows[i].scene && n++ === settled) { cut = i; break; }
+  // A chapter heading goes with its first scene.
+  while (cut > 0 && cut < rows.length && rows[cut - 1].head) cut--;
+  const join = (part) => part.filter((r) => !r.hidden).map((r) => r.text).join('\n');
+  const head = join(rows.slice(0, cut));
+  const tail = join(rows.slice(cut));
+  return { text: [head, tail].filter(Boolean).join('\n'), head, tail, levels: new Map(rows.filter((r) => r.scene).map((r) => [r.scene.id, r.level])) };
 }
+/** The table of contents is shortened, and split into its settled part, a block of this many scenes at a time. */
+const TOC_SHRINK_BLOCK = 10;
 
 /**
  * recent: prepared messages just before the reply; userMessage: the new user turn, if any.
@@ -139,7 +168,9 @@ function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], sem
   // As in the recall itself: a reply's own long text (no new message) is no rare-word question.
   const direct = latest.continued ? null : directHit(list, latest.text);
   const toc = tocRows(list, chapters, tocChars);
-  const parts = ['## 지난 장면 목차', toc.text];
+  // The settled part of the table goes with the instructions, in a message that stays the same for many turns (a site
+  // that caches whole messages, not just the start of the prompt, reuses it); the newest scenes go on in the turn's own.
+  const parts = toc.tail ? [toc.head ? '## 지난 장면 목차 (이어서: 최근 장면)' : '## 지난 장면 목차', toc.tail] : [];
   const byId = new Map(list.map((s) => [s.id, s]));
   const whole = (id) => (toc.levels.get(id) && toc.levels.get(id) !== 'full' && byId.get(id) ? tocLine(byId.get(id)) : null);
   if (semantic.length) {
@@ -161,8 +192,9 @@ function buildRecallPrompt(list, ledger, recent, userMessage, chapters = [], sem
   for (const m of before.slice(-4)) parts.push(`${m.speaker}: ${m.content.slice(-1200)}`);
   if (latest.text && latest.continued) parts.push('', '## 새 메시지 없이 이어 쓰는 차례: 바로 앞 답의 끝 (다음 답은 여기서 이어짐)', latest.text.slice(-1500));
   else if (latest.text) parts.push('', `## 방금 들어온 메시지${latest.message?.speaker ? ` (${latest.message.speaker})` : ''}`, latest.text.slice(-1500));
+  while (parts[0] === '') parts.shift();
   return [
-    { role: 'system', content: recallPrompt(pick, { why }) },
+    { role: 'system', content: toc.head ? `${recallPrompt(pick, { why })}\n\n## 지난 장면 목차\n${toc.head}` : recallPrompt(pick, { why }) },
     { role: 'user', content: parts.join('\n') },
   ];
 }

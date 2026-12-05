@@ -54,8 +54,22 @@ const CONTEXT_MESSAGES = 2;
 const MODEL_TIMEOUT_MS = 5 * 60_000;
 // Chats without a message limit still have one in practice (the token budget); fold past this many.
 const DEFAULT_WINDOW = Number(process.env.MEMORY_MODULE_DEFAULT_WINDOW) || 30;
-/** The whole recall before a reply (meaning search + the model's pick) gets this long; then the fast pick is used. */
-const RECALL_TIMEOUT_MS = Number(process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS) || 20_000;
+/**
+ * How long the whole recall before a reply (meaning search + the model's pick) may take ("회상 제한 시간", seconds);
+ * then the fast pick is used. The environment value, when set, wins (tests).
+ */
+const RECALL_LIMITS = [20, 25, 30, 40];
+const RECALL_LIMIT_DEFAULT = 30;
+const recallTimeoutMs = () => Number(process.env.MEMORY_MODULE_RECALL_TIMEOUT_MS) || (RECALL_LIMITS.includes(settings().recallLimit) ? settings().recallLimit : RECALL_LIMIT_DEFAULT) * 1000;
+/**
+ * How long the meaning search may take within it ("뜻 찾기 제한 시간", seconds). Late: the last search of the room is
+ * used, or none, and the model is asked at once; the late search still finishes in the background for the next turn.
+ */
+const RECALL_SEARCH_LIMITS = [3, 4, 5, 8];
+const RECALL_SEARCH_LIMIT_DEFAULT = 5;
+const recallSearchMs = () => Number(process.env.MEMORY_MODULE_RECALL_SEARCH_MS) || (RECALL_SEARCH_LIMITS.includes(settings().recallSearchLimit) ? settings().recallSearchLimit : RECALL_SEARCH_LIMIT_DEFAULT) * 1000;
+/** The limit before 0.39.11: a model pick that took longer is counted apart in the recall record. */
+const RECALL_OLD_LIMIT_MS = 20_000;
 /** Less than this left for the model's pick: do not start it, use the fast pick. */
 const RECALL_MIN_MODEL_MS = 3_000;
 const RECALL_MODES = ['model', 'fast', 'off'];
@@ -796,7 +810,7 @@ function removeRoomFiles(chatId) {
 
 /** Everything held in memory for one room (not the files). The next read loads from disk again. */
 function clearRoomCaches(chatId) {
-  for (const map of [cache, windows, sceneCache, namesCache, addressCache, stateCache, placesCache, conflictsCache, keepsakesCache, notebookCache, trackersCache, recallPrefsCache, selectedViews, vectorCache, chatLangs, langRecords, replyLedgers, translationCache, displayTranslationStatus, preparing, replyViews, speakerColors, recalls, turnQuery, storyDays, storyNow, mysteryRuns]) map.delete(chatId);
+  for (const map of [cache, windows, sceneCache, namesCache, addressCache, stateCache, placesCache, conflictsCache, keepsakesCache, notebookCache, trackersCache, recallPrefsCache, selectedViews, vectorCache, chatLangs, langRecords, replyLedgers, translationCache, displayTranslationStatus, preparing, replyViews, speakerColors, recalls, lastSearch, turnQuery, storyDays, storyNow, mysteryRuns]) map.delete(chatId);
   { const timer = translationTimers.get(chatId); if (timer) { clearTimeout(timer); translationTimers.delete(chatId); } }
   // A finished notebook job's status goes with the room's caches; one still running is stopped by purge/cancel, not dropped here.
   if (notebookJobs.get(chatId)?.state !== 'running') notebookJobs.delete(chatId);
@@ -968,6 +982,12 @@ const vectorFailures = new Map();
 const EMBED_BATCH = 32;
 const EMBED_MAX_PER_RUN = 800;
 const QUERY_TIMEOUT_MS = 8000;
+/** A recall's meaning search that ran past its limit is still let finish this long, for the next turn. */
+const SEARCH_LATE_MS = 30_000;
+/** The room's last meaning search stands in for a late one when it is at most this old. */
+const SEARCH_REUSE_MS = 30 * 60_000;
+/** Per room: the last meaning search that finished ({ at, model, ranking }). */
+const lastSearch = new Map();
 
 /**
  * Where vectors come from. settings().embedding:
@@ -2655,6 +2675,27 @@ function keptAttributionRun(run) {
 function loadAttributionLog(chatId) {
   const data = readJsonMemo(attributionLogFile(chatId), null, { replaceable: true });
   return data && data.version === 1 && Array.isArray(data.runs) ? data : { version: 1, runs: [] };
+}
+/**
+ * How the room's recalls went, counted from the first one this version made (the record keeps only the newest few):
+ * picked by the model (and of those, how many took longer than the old 20-second limit), fast for want of time, fast
+ * for another reason, skipped, and how often the meaning search was late (and the last one stood in).
+ */
+function countRecall(counts, entry) {
+  const c = { since: entry.at, total: 0, model: 0, modelOverOld: 0, fastTimeout: 0, fastOther: 0, skip: 0, searchLate: 0, searchReused: 0, ...(counts || {}) };
+  c.total++;
+  if (entry.used === 'model') {
+    c.model++;
+    if (entry.ms > RECALL_OLD_LIMIT_MS) c.modelOverOld++;
+  } else if (entry.used === 'skip') c.skip++;
+  else if (entry.mode === 'model' && entry.used === 'fast') {
+    if (/초 안에 회상이 끝나지 않아/.test(entry.error || '')) c.fastTimeout++;
+    else c.fastOther++;
+  }
+  if (entry.searchLate) c.searchLate++;
+  if (entry.searchReused) c.searchReused++;
+  c.last = entry.at;
+  return c;
 }
 function threadStats(ledger) {
   const open = (ledger?.threads || []).filter((t) => t.status === 'open');
@@ -4871,6 +4912,15 @@ async function routes(app) {
     recalls.clear();
     return { pick };
   }));
+  // 회상 제한 시간 (whole recall) and 뜻 찾기 제한 시간 (its meaning search), in seconds.
+  for (const [name, key, allowed, label] of [['recall-limit', 'recallLimit', RECALL_LIMITS, '회상 제한 시간'], ['recall-search-limit', 'recallSearchLimit', RECALL_SEARCH_LIMITS, '뜻 찾기 제한 시간']]) {
+    app.post(`/settings/${name}`, guard(async (req) => {
+      const seconds = Number(req.body?.seconds);
+      if (!allowed.includes(seconds)) throw Error(`${label}은 ${allowed.join(', ')}초 중 하나여야 합니다.`);
+      saveSettings({ ...settings(), [key]: seconds });
+      return { seconds };
+    }));
+  }
   app.post('/settings/recall-reason', guard(async (req) => {
     if (typeof req.body?.on !== 'boolean') throw Error('고른 이유 받기는 on: true 또는 false로 보내 주세요.');
     saveSettings({ ...settings(), recallReason: req.body.on });
@@ -5024,8 +5074,9 @@ async function routes(app) {
       recall: (() => {
         const r = recalls.get(chatId);
         const store = scenes;
-        if (!r) return { mode: settings().recall || 'model', picks: [] };
-        return { mode: r.mode, used: r.used, ms: r.ms, at: r.at, error: r.error, semantic: (r.semantic || []).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, strong: x.strong, title: store?.scenes.find((s) => s.id === x.id)?.title || null })), semanticError: r.semanticError || null, raw: (r.raw || []).map((x) => ({ number: x.number, hits: x.hits })), picks: r.picks.map((p) => ({ ...p, title: store?.scenes.find((s) => s.id === p.id)?.title || null })) };
+        const counts = loadRecallLog(chatId).counts || null;
+        if (!r) return { mode: settings().recall || 'model', picks: [], counts };
+        return { counts, mode: r.mode, used: r.used, ms: r.ms, at: r.at, error: r.error, semantic: (r.semantic || []).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, strong: x.strong, title: store?.scenes.find((s) => s.id === x.id)?.title || null })), semanticError: r.semanticError || null, searchReused: r.searchReused || null, raw: (r.raw || []).map((x) => ({ number: x.number, hits: x.hits })), picks: r.picks.map((p) => ({ ...p, title: store?.scenes.find((s) => s.id === p.id)?.title || null })) };
       })(),
       summary: summary(ledger),
       scenes: { count: scenes?.scenes.length || 0, chapters: scenes?.chapters?.length || 0, facts: scenes ? S.liveFacts(scenes).length : 0, coveredThrough: scenes?.scenes.at(-1)?.end ?? null, firstInside: windows.get(chatId) ?? scenes?.window?.firstInside ?? null },
@@ -5042,7 +5093,7 @@ async function routes(app) {
   }));
   app.get('/chats/:id/threads', guard(async (req) => ({ threads: loadLedger(safeChatId(req.params.id))?.threads || [] })));
   app.get('/chats/:id/attribution-log', guard(async (req) => ({ runs: loadAttributionLog(safeChatId(req.params.id)).runs })));
-  app.get('/chats/:id/recall-log', guard(async (req) => ({ runs: loadRecallLog(safeChatId(req.params.id)).runs })));
+  app.get('/chats/:id/recall-log', guard(async (req) => { const log = loadRecallLog(safeChatId(req.params.id)); return { runs: log.runs, counts: log.counts || null }; }));
   app.get('/chats/:id/selected-memories', guard(async (req) => {
     const chatId = safeChatId(req.params.id);
     return { items: fs.existsSync(selectedFile(chatId)) ? selectedForView(chatId, await chatMessages(chatId)) : [] };
@@ -6451,7 +6502,7 @@ async function recallBeforeReply(chatId, view, userMessage) {
   entry.key = key;
   recalls.set(chatId, entry);
   saveRecallLog(chatId, entry);
-  if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.steps?.model != null ? ` [뜻 찾기 ${entry.steps.search} ms · 기억 모델 ${entry.steps.model} ms]` : ''}${entry.error ? `; ${entry.error}` : ''}`);
+  if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.steps?.model != null ? ` [뜻 찾기 ${entry.steps.search} ms${entry.searchReused ? ' (늦어서 직전 결과 씀)' : entry.searchLate ? ' (늦어서 뺌)' : ''} · 기억 모델 ${entry.steps.model} ms]` : ''}${entry.used === 'model' && entry.ms > RECALL_OLD_LIMIT_MS ? ' (20초 넘김)' : ''}${entry.error ? `; ${entry.error}` : ''}`);
 }
 
 /**
@@ -6483,6 +6534,10 @@ function recallLogRecord(entry) {
     raw: (entry.raw || []).map((x) => ({ number: x.number, hits: x.hits })),
     usage: entry.usage || null,
     steps: entry.steps || null,
+    limits: entry.limits || null,
+    ...(entry.searchLate ? { searchLate: true } : {}),
+    ...(entry.searchReused ? { searchReused: entry.searchReused } : {}),
+    ...(entry.used === 'model' && entry.ms > RECALL_OLD_LIMIT_MS ? { overOldLimit: true } : {}),
   };
   for (const drop of ['modelReply', 'queries', 'ranking']) {
     if (JSON.stringify(record).length <= RECALL_LOG_BYTES) break;
@@ -6493,7 +6548,7 @@ function recallLogRecord(entry) {
 function saveRecallLog(chatId, entry) {
   try {
     const stored = loadRecallLog(chatId);
-    writeJson(recallLogFile(chatId), { version: 1, runs: [recallLogRecord(entry), ...stored.runs.filter((r) => !entry.key || r.key !== entry.key)].slice(0, RECALL_LOG_KEEP) });
+    writeJson(recallLogFile(chatId), { version: 1, runs: [recallLogRecord(entry), ...stored.runs.filter((r) => !entry.key || r.key !== entry.key)].slice(0, RECALL_LOG_KEEP), counts: countRecall(stored.counts, entry) });
   } catch (error) {
     log(`chat ${chatId}: could not keep the recall record (${error?.message || error})`);
   }
@@ -6508,7 +6563,7 @@ function noteRecallRender(chatId, render) {
     const { at: _at, ...was } = run.render || {};
     const { at: _now, ...now } = render;
     if (JSON.stringify(was) === JSON.stringify(now)) return;
-    writeJson(recallLogFile(chatId), { version: 1, runs: [{ ...run, render }, ...stored.runs.slice(1)] });
+    writeJson(recallLogFile(chatId), { ...stored, runs: [{ ...run, render }, ...stored.runs.slice(1)] });
   } catch (error) {
     log(`chat ${chatId}: could not keep the recall record (${error?.message || error})`);
   }
@@ -6548,7 +6603,11 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
   const recent = view.slice(-6);
   const entry = { mode, picks: [], ms: 0, at: new Date().toISOString(), error: null, used: mode };
   const started = Date.now();
-  const left = () => RECALL_TIMEOUT_MS - (Date.now() - started);
+  const limitMs = recallTimeoutMs();
+  const searchMs = recallSearchMs();
+  entry.limits = { total: limitMs, search: searchMs };
+  const left = () => limitMs - (Date.now() - started);
+  const searchLeft = () => Math.max(0, Math.min(searchMs - (Date.now() - started), left()));
   let queries = null;
   let ranking = null; // every candidate scene by meaning, closest first
   if (list.length) {
@@ -6557,18 +6616,52 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
     // so a message written in Korean finds it as well as one written or translated into English.
     const tr = writeLanguage(chatId) !== 'ko' ? translationLookup(chatId, 'ko') : null;
     // Meaning search first (quick): scenes close in meaning even when the words differ.
-    await Promise.race([embeddingSource(), new Promise((r) => setTimeout(r, Math.min(QUERY_TIMEOUT_MS, left())))]);
+    await Promise.race([embeddingSource(), new Promise((r) => setTimeout(r, searchLeft()))]);
     const index = loadVectors(chatId);
     if (index && Object.keys(index.items).length && left() > 1000) {
+      const texts = V.queryTexts(recent, userMessage);
+      entry.queries = texts;
+      // The search is not cut at its limit: it goes on in the background (up to SEARCH_LATE_MS), and what it finds is
+      // kept as the room's last search, for the next turn (or a reroll of this one) when that one is late too.
+      const asking = embedTexts(texts, 'query', AbortSignal.timeout(SEARCH_LATE_MS)).then((q) => {
+        const found = V.nearest(index, q, list, list.length);
+        lastSearch.set(chatId, { at: Date.now(), model: index.model, ranking: found });
+        return { q, found };
+      });
+      asking.catch(() => {});
+      let timer = null;
       try {
-        const texts = V.queryTexts(recent, userMessage);
-        entry.queries = texts;
-        queries = await embedTexts(texts, 'query', AbortSignal.timeout(Math.min(QUERY_TIMEOUT_MS, left())));
-        ranking = V.nearest(index, queries, list, list.length);
+        const got = await Promise.race([asking, new Promise((r) => { timer = setTimeout(() => r(null), searchLeft()); })]);
+        if (got) {
+          queries = got.q;
+          ranking = got.found;
+        } else {
+          entry.searchLate = true;
+          entry.semanticError = `뜻 찾기가 ${searchMs / 1000}초 안에 끝나지 않았습니다`;
+        }
+      } catch (error) {
+        entry.semanticError = String(error?.message || error);
+      } finally {
+        clearTimeout(timer);
+      }
+      // Late or failed: the room's last search stands in when it is recent (and made with the same embedding model),
+      // so the model still gets scenes close in meaning; else it is asked without them, at once.
+      if (!ranking) {
+        const prev = lastSearch.get(chatId);
+        if (prev && prev.model === index.model && Date.now() - prev.at <= SEARCH_REUSE_MS) {
+          const ids = new Set(list.map((s) => s.id));
+          // A "clearly closest" mark was about that turn's words: it does not add a scene to this one.
+          ranking = prev.ranking.filter((x) => ids.has(x.id)).map(({ strong, ...x }) => x);
+          entry.searchReused = { ageMs: Date.now() - prev.at };
+        }
+      }
+      if (ranking) {
         entry.semantic = ranking.slice(0, 6);
         // For the recall record: the first twenty by meaning, so a scene that was close but not picked can be found.
         entry.ranking = ranking.slice(0, 20).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, ...(x.strong ? { strong: true } : {}) }));
-        // A sentence that points back ("하준이 얘기했듯…", "그때 말했잖아") gets the scene closest to it on its own.
+      }
+      // A sentence that points back ("하준이 얘기했듯…", "그때 말했잖아") gets the scene closest to it on its own.
+      if (queries) {
         entry.pointed = [];
         texts.forEach((t, i) => {
           if (i === 0 && texts.length > 1) return;
@@ -6576,13 +6669,12 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
           const top = V.nearest(index, [queries[i]], list, 1)[0];
           if (top && !entry.pointed.some((x) => x.id === top.id)) entry.pointed.push({ id: top.id, piece: top.piece, text: t });
         });
-      } catch (error) {
-        entry.semanticError = String(error?.message || error);
       }
     }
     entry.steps = { search: Date.now() - started };
     // Nothing old is close to this message: the model is not asked, and only what the message points at itself comes in.
-    if (mode === 'model' && recallSkip() && R.unrelatedTurn(ranking?.[0]?.score, index?.model)) {
+    // (Not on a stand-in search: its distances were measured for another turn.)
+    if (mode === 'model' && recallSkip() && !entry.searchReused && R.unrelatedTurn(ranking?.[0]?.score, index?.model)) {
       entry.used = 'skip';
       entry.semantic = [];
     } else if (mode === 'model' && left() < RECALL_MIN_MODEL_MS) {
@@ -6606,7 +6698,7 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
         if (recallAgree()) entry.picks = R.agreeingPicks(entry.picks, ranking);
       } catch (error) {
         if (entry.steps.model == null && entry.steps.waited != null) entry.steps.model = Date.now() - started - entry.steps.search;
-        entry.error = error?.name === 'TimeoutError' ? `${RECALL_TIMEOUT_MS / 1000}초 안에 회상이 끝나지 않아 빠른 방식으로 골랐습니다` : String(error?.message || error);
+        entry.error = error?.name === 'TimeoutError' ? `${limitMs / 1000}초 안에 회상이 끝나지 않아 빠른 방식으로 골랐습니다` : String(error?.message || error);
         entry.used = 'fast';
       }
     }
@@ -6648,8 +6740,10 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
       const index = loadVectors(chatId);
       if (notes.length && index && Object.keys(index.items).some((k) => k.startsWith(V.NOTE_PREFIX)) && left() > 800) {
         if (!queries) {
-          await Promise.race([embeddingSource(), new Promise((r) => setTimeout(r, Math.min(QUERY_TIMEOUT_MS, left())))]);
-          queries = await embedTexts(V.queryTexts(recent, userMessage), 'query', AbortSignal.timeout(Math.min(QUERY_TIMEOUT_MS, left())));
+          // The scene search ran and was late (or failed): not asked a second time for the notes.
+          if (entry.queries) throw Error('뜻 찾기가 늦어 이번에는 수첩을 뜻으로 찾지 않았습니다');
+          await Promise.race([embeddingSource(), new Promise((r) => setTimeout(r, Math.min(searchMs, left())))]);
+          queries = await embedTexts(V.queryTexts(recent, userMessage), 'query', AbortSignal.timeout(Math.max(1, Math.min(searchMs, left()))));
         }
         entry.notes = V.nearestNotes(index, queries, notes, 12).map(({ id, score, z }) => ({ id, score, z }));
       }
@@ -6756,7 +6850,7 @@ function attach(app) {
   log('admin API ready at /api/memory-module');
 }
 
-module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, noteRecallRender, recallNames, memoryMaxChars, cachedTokens, usageNumbers, keepRawUsage, computeRecall, loadUsage: () => loadUsage(), recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
+module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, countRecall, lastSearch, noteRecallRender, recallNames, memoryMaxChars, cachedTokens, usageNumbers, keepRawUsage, computeRecall, loadUsage: () => loadUsage(), recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
 
 
 
