@@ -561,6 +561,7 @@ function renderBrief(scene) {
  * skipped: each pick left out or shortened for want of room, with the size it needed (`shortened`: went in briefly).
  */
 function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = null, after = null, detailed = Infinity, skipped = null } = {}) {
+  const HEAD = '[지금 떠오르는 지난 장면]\n';
   const taken = new Map();
   let used = 0;
   let count = 0;
@@ -578,18 +579,20 @@ function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = n
   const tryAdd = (pick) => {
     let block = blockFor(pick);
     if (block == null) return;
-    if (used + block.length > maxChars) {
+    // The heading, and the blank line between scenes, count too: the whole block stays within maxChars.
+    const cost = (b) => b.length + (taken.size ? 2 : HEAD.length);
+    if (used + cost(block) > maxChars) {
       const full = block.length;
       const short = pick.next ? null : blockFor(pick, true);
-      if (!short || used + short.length > maxChars) {
+      if (!short || used + cost(short) > maxChars) {
         skipped?.push({ id: pick.id, chars: full, ...(pick.next ? { next: true } : {}) });
         return;
       }
       skipped?.push({ id: pick.id, chars: full, shortened: short.length });
       block = short;
     }
+    used += cost(block);
     taken.set(pick, block);
-    used += block.length;
     count++;
   };
   for (const pick of picks) if (!pick.next) tryAdd(pick);
@@ -597,7 +600,7 @@ function renderRecalled(store, picks, { maxChars = 16000, npc = false, trace = n
   for (const pick of picks) if (pick.next && shown.has(pick.from)) tryAdd(pick);
   const order = picks.filter((p) => taken.has(p));
   for (const pick of order) trace?.push(pick);
-  return order.length ? `[지금 떠오르는 지난 장면]\n${order.map((p) => taken.get(p)).join('\n\n')}` : '';
+  return order.length ? `${HEAD}${order.map((p) => taken.get(p)).join('\n\n')}` : '';
 }
 
 /**
