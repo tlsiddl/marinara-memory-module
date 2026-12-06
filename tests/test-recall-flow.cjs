@@ -37,7 +37,7 @@ const provider = {
 X.setEngine({
   chats: { async getById(id) { return { id, name: '방', metadata: '{}' }; }, async listMessages() { return ROWS; } },
   characters: { async getById() { return null; } },
-  connections: { async list() { return [{ id: 'c1', name: '기억' }]; }, async getWithKey() { return { id: 'c1', name: '기억', model: 'deepseek/x', provider: 'nanogpt', apiKey: 'k' }; } },
+  connections: { async list() { return [{ id: 'c1', name: '기억' }, { id: 'c2', name: '예비' }]; }, async getWithKey(id) { return { id, name: id === 'c2' ? '예비' : '기억', model: id === 'c2' ? 'spare/y' : 'deepseek/x', provider: 'nanogpt', apiKey: 'k' }; } },
   createLLMProvider: () => provider,
   resolveBaseUrl: () => 'https://example.test/v1',
 });
@@ -55,6 +55,7 @@ beforeEach(() => {
   embedDelay = 0;
   lastPrompt = null;
   delete process.env.MEMORY_MODULE_RECALL_SEARCH_MS;
+  delete process.env.MEMORY_MODULE_RECALL_RETRY_MS;
   X.lastSearch.clear();
   X.saveSettings({ connection: 'c1', embedding: { model: 'Qwen/Qwen3-Embedding-8B' }, recall: 'model', recallAmount: 'more', recallPick: 'mix', chats: { [CHAT]: { enabled: true } } });
   const store = { ...S.emptyStore(), scenes: SCENES };
@@ -184,7 +185,7 @@ test('the recall record counts the turns: a model pick over the old 20 seconds a
   ];
   runs.forEach((r, i) => X.saveRecallLog(CHAT, { ...r, key: `k${i}` }));
   const { counts } = X.loadRecallLog(CHAT);
-  assert.deepEqual({ ...counts, since: undefined, last: undefined }, { since: undefined, last: undefined, total: 5, model: 2, modelOverOld: 1, fastTimeout: 1, fastOther: 1, skip: 1, searchLate: 2, searchReused: 1 });
+  assert.deepEqual({ ...counts, since: undefined, last: undefined }, { since: undefined, last: undefined, total: 5, model: 2, modelOverOld: 1, fastTimeout: 1, fastOther: 1, skip: 1, searchLate: 2, searchReused: 1, retried: 0, retryUsed: 0 });
   assert.equal(counts.since, at);
   assert.equal(X.loadRecallLog(CHAT).runs[3].overOldLimit, true);
   // The note written after the memory is made keeps the counts.
@@ -192,4 +193,78 @@ test('the recall record counts the turns: a model pick over the old 20 seconds a
   X.noteRecallRender(CHAT, { at, room: 1, recalledChars: 0, shown: [], skipped: [] });
   assert.equal(X.loadRecallLog(CHAT).counts.total, 5);
   assert.ok(X.loadRecallLog(CHAT).runs[0].render);
+});
+
+// The memory model asked once more (askRecall): the fake model answers each call as given, by its turn.
+const answerAfter = (ms, content = JSON.stringify(reply)) => (options) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve({ content, usage: { prompt_tokens: 100 } }), ms);
+  options.signal.addEventListener('abort', () => { clearTimeout(t); resolve({ content: '', finishReason: 'abort', usage: {} }); }, { once: true });
+});
+const byTurn = (...answers) => { let n = 0; const models = []; respond = (options) => { models.push(options.model); return answers[n++](options); }; return models; };
+
+test('no answer in time: asked once more, and the second answer, come first, is used', async () => {
+  process.env.MEMORY_MODULE_RECALL_RETRY_MS = '300';
+  const models = byTurn(answerAfter(10_000), answerAfter(100));
+  const started = Date.now();
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(asked, 2);
+  assert.ok(Date.now() - started < 2000, 'did not wait for the first');
+  assert.equal(result.retry.why, 'slow');
+  assert.ok(result.retry.afterMs >= 250 && result.retry.afterMs < 1000, JSON.stringify(result.retry));
+  assert.equal(result.retry.used, 'retry');
+  assert.equal(result.retry.connection, '기억', 'the memory connection itself by default');
+  assert.deepEqual(models, ['deepseek/x', 'deepseek/x']);
+  assert.ok(result.steps.model >= 250, JSON.stringify(result.steps));
+  assert.ok(result.picks.some((p) => p.id === 'S1'));
+});
+
+test('asked once more, but the first answer comes first: that one is used', async () => {
+  process.env.MEMORY_MODULE_RECALL_RETRY_MS = '200';
+  byTurn(answerAfter(500), answerAfter(3000));
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(result.retry.used, 'first');
+  assert.ok(result.steps.model < 1500, 'the other one was not waited for');
+});
+
+test('the first answer cannot be read: asked again at once, on the connection set for it', async () => {
+  assert.equal((await post('/settings/recall-retry', { connection: 'c2' })).error, null);
+  const models = byTurn(answerAfter(50, '{"scene":"S1"}'), answerAfter(50));
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(result.retry.why, 'failed');
+  assert.equal(result.retry.connection, '예비');
+  assert.match(result.retry.firstError, /읽지 못했습니다/);
+  assert.deepEqual(models, ['deepseek/x', 'spare/y']);
+  // The counts and the record keep it.
+  X.saveRecallLog(CHAT, { ...result, key: 'retry1' });
+  const { counts, runs } = X.loadRecallLog(CHAT);
+  assert.equal(counts.retried, 1);
+  assert.equal(counts.retryUsed, 1);
+  assert.equal(runs[0].retry.used, 'retry');
+});
+
+test('neither answers: the quick way, with both tries kept', async () => {
+  process.env.MEMORY_MODULE_RECALL_RETRY_MS = '200';
+  byTurn(answerAfter(60_000), answerAfter(60_000));
+  const { result } = await recall();
+  assert.equal(result.used, 'fast');
+  assert.equal(asked, 2);
+  assert.match(result.error, /초 안에 회상이 끝나지 않아/);
+  assert.equal(result.retry.used, null);
+});
+
+test('set to not send again: asked once only; an unknown connection is refused', async () => {
+  process.env.MEMORY_MODULE_RECALL_RETRY_MS = '200';
+  assert.equal((await post('/settings/recall-retry', { connection: 'off' })).error, null);
+  byTurn(answerAfter(800), answerAfter(50));
+  const { result } = await recall();
+  assert.equal(result.used, 'model');
+  assert.equal(asked, 1);
+  assert.equal(result.retry, undefined);
+  assert.match((await post('/settings/recall-retry', { connection: 'nope' })).error, /찾지 못했습니다/);
+  assert.equal(X.settings().recallRetry, 'off');
+  assert.equal((await post('/settings/recall-retry', { connection: '' })).error, null);
+  assert.equal(X.settings().recallRetry, undefined);
 });

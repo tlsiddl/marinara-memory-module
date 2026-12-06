@@ -1810,7 +1810,15 @@
   function recallCounts(c) {
     if (!c?.total) return '';
     const day = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
-    return `<h3>회상 횟수 (${esc(day(c.since))}부터)</h3><p class="hint">모두 ${c.total}번 · 기억 모델이 고름 ${c.model}번 (그중 <b>20초 넘겨 성공 ${c.modelOverOld}번</b>) · 시간이 다 돼 빠른 방식 ${c.fastTimeout}번${c.fastOther ? ` · 다른 이유로 빠른 방식 ${c.fastOther}번` : ''}${c.skip ? ` · 건너뜀 ${c.skip}번` : ''} · 뜻 찾기 늦음 ${c.searchLate}번 (직전 결과 씀 ${c.searchReused}번)</p>`;
+    return `<h3>회상 횟수 (${esc(day(c.since))}부터)</h3><p class="hint">모두 ${c.total}번 · 기억 모델이 고름 ${c.model}번 (그중 <b>20초 넘겨 성공 ${c.modelOverOld}번</b>) · 시간이 다 돼 빠른 방식 ${c.fastTimeout}번${c.fastOther ? ` · 다른 이유로 빠른 방식 ${c.fastOther}번` : ''}${c.skip ? ` · 건너뜀 ${c.skip}번` : ''} · 뜻 찾기 늦음 ${c.searchLate}번 (직전 결과 씀 ${c.searchReused}번)${c.retried ? ` · 기억 모델에 다시 보냄 ${c.retried}번 (다시 보낸 답 씀 ${c.retryUsed || 0}번)` : ''}</p>`;
+  }
+
+  /** The memory model was asked once more this turn: when, on which connection, and whose answer was used. */
+  function retryLine(r) {
+    if (!r) return '';
+    const when = r.why === 'failed' ? '첫 요청이 실패해서' : `첫 요청이 ${Math.round((r.afterMs || 0) / 1000)}초 동안 답이 없어`;
+    const used = r.used === 'retry' ? '다시 보낸 쪽 답을 썼습니다' : r.used === 'first' ? '그래도 처음 요청의 답이 먼저 와서 그 답을 썼습니다' : '두 요청 모두 답을 받지 못했습니다';
+    return `<div class="note">기억 모델: ${when} ${r.connection ? `${esc(r.connection)}(으)로 ` : ''}한 번 더 보냈고, ${used}.</div>`;
   }
 
   function recallCard() {
@@ -1823,7 +1831,7 @@
     return `<div class="paper"><h2>이번 답변에 떠오른 장면</h2>
       ${picks ? `<div class="record-list">${picks}</div>` : '<p class="hint">고른 장면이 없습니다.</p>'}
       ${near ? `<h3>뜻이 가까운 장면 (임베딩${rc.searchReused ? ` · 늦어서 ${Math.max(1, Math.round(rc.searchReused.ageMs / 60000))}분 전 뜻 찾기 결과를 씀` : ''})</h3><p class="record-links">${near}</p><small>숫자는 비슷한 정도입니다. 다른 장면보다 눈에 띄게 가까운 장면(뚜렷함)은 모델이 놓쳐도 함께 떠올립니다.</small>` : ''}
-      ${rc.semanticError ? `<div class="note">${rc.semanticError.includes('초 안에 끝나지') ? '' : '뜻 찾기 오류: '}${esc(rc.semanticError)}</div>` : ''}${counts}</div>`;
+      ${rc.semanticError ? `<div class="note">${rc.semanticError.includes('초 안에 끝나지') ? '' : '뜻 찾기 오류: '}${esc(rc.semanticError)}</div>` : ''}${retryLine(rc.retry)}${counts}</div>`;
   }
 
   let recallTest = null;
@@ -1994,7 +2002,11 @@
           ${[20, 25, 30, 40].map((n) => `<option value="${n}" ${Number(serverSettings?.recallLimit || 30) === n ? 'selected' : ''}>${n}초${n === 30 ? ' (기본)' : n === 20 ? ' — 예전 값' : ''}</option>`).join('')}</select></label>
         <label>뜻 찾기 제한 시간<select id="setRecallSearchLimit">
           ${[3, 4, 5, 8].map((n) => `<option value="${n}" ${Number(serverSettings?.recallSearchLimit || 5) === n ? 'selected' : ''}>${n}초${n === 5 ? ' (기본)' : n === 8 ? ' — 예전 값' : ''}</option>`).join('')}</select></label>
-        <p class="hint">회상(뜻 찾기 + 기억 모델)이 회상 제한 시간 안에 끝나지 않으면 빠른 방식으로 고릅니다. 그동안 답변이 기다립니다. 뜻 찾기가 제한 시간을 넘기면 이 방의 직전 뜻 찾기 결과(30분 안)를 쓰거나 빼고 바로 기억 모델에게 묻습니다. 늦은 뜻 찾기는 뒤에서 마저 끝나 다음 차례에 쓰입니다.</p>
+        <label>다시 보낼 연결<select id="setRecallRetry">
+          <option value="" ${!serverSettings?.recallRetry ? 'selected' : ''}>기억 정리 연결 그대로 (기본)</option>
+          <option value="off" ${serverSettings?.recallRetry === 'off' ? 'selected' : ''}>다시 보내지 않기</option>
+          ${connections.map((c) => `<option value="${esc(c.id)}" ${c.id === serverSettings?.recallRetry ? 'selected' : ''}>${esc(c.name)}${c.model ? ` · ${esc(c.model)}` : ''}</option>`).join('')}</select></label>
+        <p class="hint">회상(뜻 찾기 + 기억 모델)이 회상 제한 시간 안에 끝나지 않으면 빠른 방식으로 고릅니다. 그동안 답변이 기다립니다. 뜻 찾기가 제한 시간을 넘기면 이 방의 직전 뜻 찾기 결과(30분 안)를 쓰거나 빼고 바로 기억 모델에게 묻습니다. 늦은 뜻 찾기는 뒤에서 마저 끝나 다음 차례에 쓰입니다. 기억 모델이 10초 안에 답하지 않거나 실패하면 다시 보낼 연결로 한 번 더 묻고, 먼저 온 답을 씁니다(그 차례는 토큰이 두 번 듭니다).</p>
         <label>고른 이유 받기<select id="setRecallReason">
           <option value="on" ${serverSettings?.recallReason !== false ? 'selected' : ''}>받기 (기본)</option>
           <option value="off" ${serverSettings?.recallReason === false ? 'selected' : ''}>빼기 — 더 빠름 · 이유 대신 확신 정도만 보임</option></select></label>
@@ -3449,6 +3461,8 @@
         const searchLimit = Number(root.querySelector('#setRecallSearchLimit')?.value);
         if (limit && limit !== Number(serverSettings?.recallLimit || 30)) changes.push(['/settings/recall-limit', { seconds: limit }]);
         if (searchLimit && searchLimit !== Number(serverSettings?.recallSearchLimit || 5)) changes.push(['/settings/recall-search-limit', { seconds: searchLimit }]);
+        const retry = root.querySelector('#setRecallRetry')?.value;
+        if (retry != null && retry !== (serverSettings?.recallRetry || '')) changes.push(['/settings/recall-retry', { connection: retry }]);
         if (reason && reason !== (serverSettings?.recallReason === false ? 'off' : 'on')) changes.push(['/settings/recall-reason', { on: reason === 'on' }]);
         if (skip && skip !== (serverSettings?.recallSkip === true ? 'on' : 'off')) changes.push(['/settings/recall-skip', { on: skip === 'on' }]);
         if (agree && agree !== (serverSettings?.recallAgree === true ? 'on' : 'off')) changes.push(['/settings/recall-agree', { on: agree === 'on' }]);

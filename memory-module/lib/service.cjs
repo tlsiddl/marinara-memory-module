@@ -72,6 +72,15 @@ const recallSearchMs = () => Number(process.env.MEMORY_MODULE_RECALL_SEARCH_MS) 
 const RECALL_OLD_LIMIT_MS = 20_000;
 /** Less than this left for the model's pick: do not start it, use the fast pick. */
 const RECALL_MIN_MODEL_MS = 3_000;
+/**
+ * The memory model's pick not answered in this long (or failed before): it is asked once more, and the first answer
+ * that reads as a pick is used. A provider sometimes holds a request for the whole limit without answering, while one
+ * it does answer comes back in a few seconds. Sent to the connection set as "다시 보낼 연결" (settings.recallRetry: none
+ * set = the memory connection itself, 'off' = never sent again).
+ */
+const recallRetryMs = () => Number(process.env.MEMORY_MODULE_RECALL_RETRY_MS) || 10_000;
+/** Less than this left of the limit: not sent again (it could not come back in time). */
+const RECALL_RETRY_MIN_LEFT_MS = 4_000;
 const RECALL_MODES = ['model', 'fast', 'off'];
 
 function log(message) {
@@ -2681,8 +2690,14 @@ function loadAttributionLog(chatId) {
  * picked by the model (and of those, how many took longer than the old 20-second limit), fast for want of time, fast
  * for another reason, skipped, and how often the meaning search was late (and the last one stood in).
  */
+/** For the log line: " · 10.0초 뒤 다시 보냄(연결) → 다시 보낸 답 씀". */
+function retryNote(retry) {
+  if (!retry) return '';
+  const used = retry.used === 'retry' ? '다시 보낸 답 씀' : retry.used === 'first' ? '처음 답 씀' : '둘 다 답 못 받음';
+  return ` · ${retry.why === 'failed' ? '실패해서' : `${(retry.afterMs / 1000).toFixed(1)}초 뒤`} 다시 보냄${retry.connection ? `(${retry.connection})` : ''} → ${used}`;
+}
 function countRecall(counts, entry) {
-  const c = { since: entry.at, total: 0, model: 0, modelOverOld: 0, fastTimeout: 0, fastOther: 0, skip: 0, searchLate: 0, searchReused: 0, ...(counts || {}) };
+  const c = { since: entry.at, total: 0, model: 0, modelOverOld: 0, fastTimeout: 0, fastOther: 0, skip: 0, searchLate: 0, searchReused: 0, retried: 0, retryUsed: 0, ...(counts || {}) };
   c.total++;
   if (entry.used === 'model') {
     c.model++;
@@ -2694,6 +2709,11 @@ function countRecall(counts, entry) {
   }
   if (entry.searchLate) c.searchLate++;
   if (entry.searchReused) c.searchReused++;
+  // Sent to the memory model once more (see askRecall), and how often that second answer was the one used.
+  if (entry.retry) {
+    c.retried = (c.retried || 0) + 1;
+    if (entry.retry.used === 'retry') c.retryUsed = (c.retryUsed || 0) + 1;
+  }
   c.last = entry.at;
   return c;
 }
@@ -4921,6 +4941,20 @@ async function routes(app) {
       return { seconds };
     }));
   }
+  // 다시 보낼 연결: where the memory model's pick is sent again when it does not answer in time
+  // ('' = the memory connection itself, 'off' = not sent again, else a connection's id).
+  app.post('/settings/recall-retry', guard(async (req) => {
+    const connection = String(req.body?.connection ?? '').trim();
+    if (connection && connection !== 'off') {
+      const list = await (await engine()).connections.list();
+      if (!list.some((c) => c.id === connection)) throw Error(`연결 "${connection}"을(를) 찾지 못했습니다.`);
+    }
+    const next = { ...settings() };
+    if (connection) next.recallRetry = connection;
+    else delete next.recallRetry;
+    saveSettings(next);
+    return { connection };
+  }));
   app.post('/settings/recall-reason', guard(async (req) => {
     if (typeof req.body?.on !== 'boolean') throw Error('고른 이유 받기는 on: true 또는 false로 보내 주세요.');
     saveSettings({ ...settings(), recallReason: req.body.on });
@@ -5076,7 +5110,7 @@ async function routes(app) {
         const store = scenes;
         const counts = loadRecallLog(chatId).counts || null;
         if (!r) return { mode: settings().recall || 'model', picks: [], counts };
-        return { counts, mode: r.mode, used: r.used, ms: r.ms, at: r.at, error: r.error, semantic: (r.semantic || []).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, strong: x.strong, title: store?.scenes.find((s) => s.id === x.id)?.title || null })), semanticError: r.semanticError || null, searchReused: r.searchReused || null, raw: (r.raw || []).map((x) => ({ number: x.number, hits: x.hits })), picks: r.picks.map((p) => ({ ...p, title: store?.scenes.find((s) => s.id === p.id)?.title || null })) };
+        return { counts, mode: r.mode, used: r.used, ms: r.ms, at: r.at, error: r.error, semantic: (r.semantic || []).map((x) => ({ id: x.id, score: Math.round(x.score * 1000) / 1000, strong: x.strong, title: store?.scenes.find((s) => s.id === x.id)?.title || null })), semanticError: r.semanticError || null, searchReused: r.searchReused || null, retry: r.retry || null, raw: (r.raw || []).map((x) => ({ number: x.number, hits: x.hits })), picks: r.picks.map((p) => ({ ...p, title: store?.scenes.find((s) => s.id === p.id)?.title || null })) };
       })(),
       summary: summary(ledger),
       scenes: { count: scenes?.scenes.length || 0, chapters: scenes?.chapters?.length || 0, facts: scenes ? S.liveFacts(scenes).length : 0, coveredThrough: scenes?.scenes.at(-1)?.end ?? null, firstInside: windows.get(chatId) ?? scenes?.window?.firstInside ?? null },
@@ -6502,7 +6536,7 @@ async function recallBeforeReply(chatId, view, userMessage) {
   entry.key = key;
   recalls.set(chatId, entry);
   saveRecallLog(chatId, entry);
-  if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.steps?.model != null ? ` [뜻 찾기 ${entry.steps.search} ms${entry.searchReused ? ' (늦어서 직전 결과 씀)' : entry.searchLate ? ' (늦어서 뺌)' : ''} · 기억 모델 ${entry.steps.model} ms]` : ''}${entry.used === 'model' && entry.ms > RECALL_OLD_LIMIT_MS ? ' (20초 넘김)' : ''}${entry.error ? `; ${entry.error}` : ''}`);
+  if (entry.picks.length || entry.error || entry.used === 'skip') log(`chat ${chatId}: recall ${entry.used} → ${entry.picks.map((p) => p.id).join(', ') || 'none'} (${entry.ms} ms)${entry.steps?.model != null ? ` [뜻 찾기 ${entry.steps.search} ms${entry.searchReused ? ' (늦어서 직전 결과 씀)' : entry.searchLate ? ' (늦어서 뺌)' : ''} · 기억 모델 ${entry.steps.model} ms${retryNote(entry.retry)}]` : ''}${entry.used === 'model' && entry.ms > RECALL_OLD_LIMIT_MS ? ' (20초 넘김)' : ''}${entry.error ? `; ${entry.error}` : ''}`);
 }
 
 /**
@@ -6538,6 +6572,7 @@ function recallLogRecord(entry) {
     ...(entry.searchLate ? { searchLate: true } : {}),
     ...(entry.searchReused ? { searchReused: entry.searchReused } : {}),
     ...(entry.used === 'model' && entry.ms > RECALL_OLD_LIMIT_MS ? { overOldLimit: true } : {}),
+    ...(entry.retry ? { retry: entry.retry } : {}),
   };
   for (const drop of ['modelReply', 'queries', 'ranking']) {
     if (JSON.stringify(record).length <= RECALL_LOG_BYTES) break;
@@ -6596,6 +6631,71 @@ function chatCommonWords(chatId, view) {
   const words = R.commonWords(story);
   commonWordsCache.set(chatId, { count: story.length, words });
   return words;
+}
+
+/**
+ * The memory model's pick for a recall, within budgetMs. Not answered in recallRetryMs (or failed before that), it is
+ * asked once more on the connection set for it, and the first answer that reads as a pick (a list of scenes, not a
+ * piece of one) is used; the other one is stopped. What happened is kept on entry.retry for the recall record:
+ * why it was sent again, how long after, on which connection, whose answer was used, and each side's error.
+ */
+function askRecall(prompt, budgetMs, entry) {
+  const retryAs = settings().recallRetry;
+  const asked = Date.now();
+  const end = asked + budgetMs;
+  const timeLeft = () => end - Date.now();
+  const stop = new AbortController();
+  const errors = {};
+  return new Promise((resolve, reject) => {
+    let running = 0;
+    let settled = false;
+    let timer = null;
+    const finish = (done, value, which) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stop.abort();
+      if (entry.retry) {
+        entry.retry.used = which || null;
+        if (errors.first) entry.retry.firstError = errors.first;
+        if (errors.retry) entry.retry.error = errors.retry;
+      }
+      done(value);
+    };
+    const send = (which, getModel) => {
+      running++;
+      Promise.resolve().then(getModel).then(async (model) => {
+        if (settled) return;
+        if (which === 'retry') entry.retry.connection = model.name || model.model || null;
+        model.signal = AbortSignal.any([AbortSignal.timeout(Math.max(1000, timeLeft())), stop.signal]);
+        const reply = await askModel(model, prompt, { maxTokens: 600 });
+        if (settled) return;
+        entry.modelReply = String(reply || '').slice(0, 2000);
+        const parsed = L.parseJsonObject(reply);
+        // Only the whole answer counts: a piece of it (one scene's braces in an answer that was cut off) is not read as one.
+        if (!parsed || !Array.isArray(parsed.recall)) throw Error('기억 모델의 답을 읽지 못했습니다');
+        finish(resolve, { parsed, usage: model.lastUsage || null, ms: Date.now() - asked, which }, entry.retry ? which : null);
+      }).catch((error) => {
+        if (settled) return;
+        running--;
+        errors[which] = String(error?.message || error).slice(0, 200);
+        errors[`${which}Error`] = error;
+        if (sendAgain('failed')) return;
+        // Both failed: a timeout says it best ("N초 안에 회상이 끝나지 않아"), else the last error.
+        const timedOut = [errors.firstError, errors.retryError].find((e) => e?.name === 'TimeoutError');
+        if (!running) finish(reject, timedOut || errors.retryError || errors.firstError);
+      });
+    };
+    const sendAgain = (why) => {
+      if (entry.retry || settled || retryAs === 'off' || timeLeft() < RECALL_RETRY_MIN_LEFT_MS) return false;
+      clearTimeout(timer);
+      entry.retry = { why, afterMs: Date.now() - asked, connection: null };
+      send('retry', () => memoryModel(retryAs || undefined));
+      return true;
+    };
+    send('first', () => memoryModel());
+    if (retryAs !== 'off') timer = setTimeout(() => sendAgain('slow'), recallRetryMs());
+  });
 }
 
 /** The recall itself: which old scenes come up for this turn, and why. Used before a reply and by the test. */
@@ -6682,18 +6782,11 @@ async function computeRecall(chatId, store, view, userMessage, { mode, firstInsi
       entry.used = 'fast';
     } else if (mode === 'model') {
       try {
-        const model = await memoryModel();
-        model.signal = AbortSignal.timeout(Math.max(1000, left()));
-        const asked = Date.now();
         entry.steps.waited = Math.max(1000, left());
-        const reply = await askModel(model, R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick(), why: reasons || recallReason() }), { maxTokens: 600 });
-        entry.modelReply = String(reply || '').slice(0, 2000);
-        const u = model.lastUsage;
+        const prompt = R.buildRecallPrompt(list, ledger, recent, userMessage, store.chapters || [], entry.semantic || [], { tocChars: recallTocChars(), pick: recallPick(), why: reasons || recallReason() });
+        const { parsed, usage: u, ms } = await askRecall(prompt, entry.steps.waited, entry);
         if (u) entry.usage = { prompt: Number(u.promptTokens ?? u.prompt_tokens ?? NaN) || null, cached: cachedTokens(u), output: Number(u.completionTokens ?? u.completion_tokens ?? NaN) || null, raw: u.raw || null };
-        entry.steps.model = Date.now() - asked;
-        const parsed = L.parseJsonObject(reply);
-        // Only the whole answer counts: a piece of it (one scene's braces in an answer that was cut off) is not read as one.
-        if (!parsed || !Array.isArray(parsed.recall)) throw Error('기억 모델의 답을 읽지 못했습니다');
+        entry.steps.model = ms;
         entry.picks = R.applyRecall(parsed, list, store.chapters || [], [...recent.map((m) => m.content), userMessage || ''].join(' '), { tr, pick: recallPick(), latest: R.latestUser(recent, userMessage).text });
         if (recallAgree()) entry.picks = R.agreeingPicks(entry.picks, ranking);
       } catch (error) {
