@@ -125,11 +125,45 @@ test('a long contents list drops event lines before titles, the same way every t
   const ask = (text, semantic) => R.buildRecallPrompt(list, null, [], text, [], semantic)[1].content;
   const prompt = ask('빙결 공학 얘기', [{ id: 'S10', score: 0.8, piece: 0 }]);
   assert.match(prompt, /## 뜻이 가까운 장면[^\n]*\n- S10 \|  \| 장면 10: 하준이 서아 때문에 빙결 공학 수석이 됐다 ·사건 10 자세히.* — 가까운 사건: 사건 10/, 'its whole line, as the table used to keep it');
-  // The table is the start of the prompt, and it is the same whatever the turn is about.
-  const other = ask('다른 얘기', [{ id: 'S200', score: 0.7 }]);
-  const head = (p) => p.slice(0, p.indexOf('\n\n## 뜻이 가까운 장면'));
-  assert.equal(head(prompt), head(other));
-  assert.ok(prompt.startsWith(`## 지난 장면 목차\n${toc}\n`));
+  // The table goes with the instructions, and that message is the same whatever the turn is about.
+  const system = (text, semantic) => R.buildRecallPrompt(list, null, [], text, [], semantic)[0].content;
+  assert.equal(system('빙결 공학 얘기', [{ id: 'S10', score: 0.8, piece: 0 }]), system('다른 얘기', [{ id: 'S200', score: 0.7 }]));
+  assert.ok(system('다른 얘기', []).endsWith(`\n\n## 지난 장면 목차\n${toc}`));
+  assert.ok(prompt.startsWith('## 뜻이 가까운 장면'), 'all 330 scenes are settled: nothing of the table is left for the turn');
+});
+
+test('a new scene leaves the settled table as it was: only the newest unfinished block of ten goes with the turn', () => {
+  const scene = (i) => ({ id: `S${i + 1}`, start: i, end: i, time: null, place: null, title: `장면 ${i + 1}`, summary: `요약 ${i + 1} ${'내용 '.repeat(25)}`, events: [{ text: `사건 ${i + 1} ${'자세히 '.repeat(12)}`, importance: 'major', quotes: [] }], recollections: [] });
+  const all = Array.from({ length: 360 }, (_, i) => scene(i));
+  const ask = (n) => R.buildRecallPrompt(all.slice(0, n), null, [], '그 일', [], []);
+  // From 331 to 339 scenes (past the length limit, so old lines are being shortened) the instructions message stays
+  // the same: the new scenes go after it, in the turn's own message.
+  const base = ask(331)[0].content;
+  for (let n = 332; n < 340; n++) assert.equal(ask(n)[0].content, base, `with ${n} scenes`);
+  assert.match(ask(335)[1].content, /^## 지난 장면 목차 \(이어서: 최근 장면\)\nS331 \|[^\n]*\n(?:[^\n]*\n){3}S335 \|/);
+  assert.doesNotMatch(base, /^S331 \|/m);
+  // The block fills: the settled part moves on once, then holds again.
+  assert.notEqual(ask(340)[0].content, base);
+  assert.equal(ask(345)[0].content, ask(340)[0].content);
+  // Whatever the split, the whole table is the same one buildToc gives, under its limit.
+  for (const n of [331, 337, 340, 359]) {
+    const [sys, user] = ask(n);
+    const head = sys.content.split('## 지난 장면 목차\n')[1];
+    const tail = (user.content.match(/^## 지난 장면 목차 \(이어서: 최근 장면\)\n([\s\S]*?)(?:\n\n## |$)/) || [])[1];
+    assert.equal([head, tail].filter(Boolean).join('\n'), R.buildToc(all.slice(0, n), []));
+    assert.ok(R.buildToc(all.slice(0, n), []).length <= 50000);
+  }
+});
+
+test('old lines are shortened ten scenes at a time, so one more scene does not change a line far up the table', () => {
+  const scene = (i) => ({ id: `S${i + 1}`, start: i, end: i, time: null, place: null, title: `장면 ${i + 1}`, summary: `요약 ${i + 1} ${'내용 '.repeat(25)}`, events: [{ text: `사건 ${i + 1} ${'자세히 '.repeat(12)}`, importance: 'major', quotes: [] }], recollections: [] });
+  const all = Array.from({ length: 200 }, (_, i) => scene(i));
+  const levels = (n) => [...R.tocRows(all.slice(0, n), [], 30000).levels.values()];
+  const shortened = (n) => levels(n).filter((l) => l !== 'full').length;
+  for (let n = 150; n < 200; n++) assert.equal(shortened(n) % 10, 0, `with ${n} scenes`);
+  let changes = 0;
+  for (let n = 150; n < 199; n++) if (shortened(n + 1) !== shortened(n)) changes++;
+  assert.ok(changes <= 8, `the shortened part moved ${changes} times in 49 new scenes`);
 });
 
 test('close-in-meaning scenes that did not come up in full go in as just the matching event', () => {
