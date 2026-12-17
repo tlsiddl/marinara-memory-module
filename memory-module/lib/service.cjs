@@ -54,6 +54,8 @@ const CONTEXT_MESSAGES = 2;
 const MODEL_TIMEOUT_MS = 5 * 60_000;
 // Chats without a message limit still have one in practice (the token budget); fold past this many.
 const DEFAULT_WINDOW = Number(process.env.MEMORY_MODULE_DEFAULT_WINDOW) || 30;
+// Tells a host that chatWindow() asks globalThis.__memoryChatWindow first (see chatWindow).
+globalThis.__memoryModuleWindowHook = true;
 /**
  * How long the whole recall before a reply (meaning search + the model's pick) may take ("회상 제한 시간", seconds);
  * then the fast pick is used. The environment value, when set, wins (tests).
@@ -1781,8 +1783,20 @@ function settled(messages) {
   return messages.length && messages.at(-1).role !== 'user' ? messages.slice(0, -1) : messages;
 }
 
-/** How many of the newest messages the reply model sees directly in this chat. */
-async function chatWindow(chatId) {
+/**
+ * How many of the newest messages the reply model sees directly in this chat.
+ * A host that trims what is sent (for example a step-wise trim that keeps 40, then drops to 20) can answer instead through
+ * globalThis.__memoryChatWindow(chatId, { purpose, body }): purpose 'fold' asks for the fewest messages that may stay in view
+ * (scenes are folded up to there, so nothing leaves view before it is folded), 'boundary' asks how many this reply sends
+ * (memory shows the scenes before that). A missing or non-positive answer keeps the chat limit, so other hosts see no change.
+ */
+async function chatWindow(chatId, purpose = 'fold', body = null) {
+  try {
+    const host = typeof globalThis.__memoryChatWindow === 'function' ? globalThis.__memoryChatWindow(chatId, { purpose, body }) : null;
+    if (Number.isInteger(host) && host > 0) return host;
+  } catch {
+    /* a failing host hook falls back to the chat limit */
+  }
   try {
     const e = await engine();
     const chat = await e.chats.getById(chatId);
@@ -6391,7 +6405,7 @@ async function syncBeforeReply(chatId, body) {
   if (now) storyNow.set(chatId, now);
   const day = L.storyDate(view);
   if (day) storyDays.set(chatId, day);
-  const window = await chatWindow(chatId);
+  const window = await chatWindow(chatId, 'boundary', body);
   windows.set(chatId, S.firstInsideWindow(view, Math.max(1, window - (body?.userMessage ? 1 : 0))));
   checkScenesBeforeReply(chatId, view);
   selectedForView(chatId, view);
@@ -6943,7 +6957,7 @@ function attach(app) {
   log('admin API ready at /api/memory-module');
 }
 
-module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, countRecall, lastSearch, noteRecallRender, recallNames, memoryMaxChars, cachedTokens, usageNumbers, keepRawUsage, computeRecall, loadUsage: () => loadUsage(), recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
+module.exports = { fixSpeakers, speakerInstructions, nameInstructions, attach, renderLedger, processChat, chatMessages, DATA_DIR, _test: { chatWindow, seedNames, forgottenSet, loadAddress, saveAddress, refreshAddress, presentPeople, Addr, loadState, saveState, loadPlaces, savePlaces, loadKeepsakes, saveKeepsakes, loadNotebook, saveNotebook, Nb, loadTrackers, saveTrackers, Tk, loadConflicts, saveConflicts, refreshConflicts, refreshWorld, Cf, Ks, organizeFor, sceneTokens, lastScenePeople, St, Pl, listRooms, purgeChatMemory, purgeIfGone, deleteOnSend, deletePrepare, listOrphans, deleteOrphans, goneChats, loadNames, saveNames, enqueue, foldScenes, reviewAttributions, loadAttributionLog, sceneJobs, selectedForView, loadSelected, recalls, windows, loadRecallPrefs, saveRecallPrefs, loadRecallLog, saveRecallLog, countRecall, lastSearch, noteRecallRender, recallNames, memoryMaxChars, cachedTokens, usageNumbers, keepRawUsage, computeRecall, loadUsage: () => loadUsage(), recallReport, recallCandidates, setSelectedQuery: (id, query) => turnQuery.set(id, query), condense, branchMemory, branchOnSend, inheritBranch, setEngine: (e) => { enginePromise = Promise.resolve(e); }, saveLedger, loadLedger, saveSettings, settings, readJson, writeJson, loadScenes, saveScenes, checkFiles, recallFingerprint, health, trackerClock, addTrackerClock, storyToday, storyDays, translationLookup, staleNames, autoMergeByGlossary, translateDisplayLater, fixNoteLanguages, tidySteps, tidyLedger, noteUsage, usageSummary, planAnswersOn, notebookLanguageOf, notebookLanguageSetting, rebuildNotebook, notebookJobStatus, notebookRunning: (id) => notebookJobs.get(id)?.state === 'running', loadTranslations, saveTranslations, translationRun: (id, texts) => translateMissing(id, "ko", texts), flushTranslations, clearTranslationFailures, translationGaveUp, chatLangs, langRecords, loadLang, noteLanguage, LANG_REFRESH_EVERY, memoryLanguage, injectionLines, displayTranslationTexts, withLanguage, renderMemorySource, syncBeforeReply, routinePeople, noteSourceKo, sourceKo, sourceQuoteItems, quoteHints, roomSetup, setupNote, withSetup, nameInstructions, jobs, writeLanguage, roomWriteLanguage, promptLanguage, memoryCallOptions, lightRefused, routineSetting, routineEnabled, attributionSetting, featureOn, featureSetting, F, B, clearRoomCaches, RESTORE_UNDO_DIR, connectionWithKey, memoryModel, startTrial, trials, roomMode, setRoomMode, roomPeople, stampMode, worldArchivePeople, waPeopleCache, simulatorExample, petNotes, askModel, worldLink, worldLinked, worldLinkOn, setWorldLink, worldRelations, worldRelCache, worldSpecies, sceneOptions } };
 
 
 
