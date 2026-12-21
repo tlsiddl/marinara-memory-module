@@ -1,3 +1,9 @@
+# 0.39.14
+
+- **마리나라 2.5.4에서도 이름 · 말풍선 지시가 들어갑니다.** 2.5.4는 답 만드는 코드 · 프롬프트 미리 보기 · 보낸 그대로 보기를 다른 파일(services/generation/run-generation.js · services/prompt/peek-prompt.js · services/generation/dry-run/prepare-dry-run.js)로 옮겨, 0.39.13을 2.5.4에 올리면 이 여섯 곳이 스스로 꺼졌습니다(speakerNamesPrompt · speakerPrompt · namesPreview · speakerPreview · namesDryRun · speakerDryRun). 같은 글을 새 파일에서 찾아 붙입니다. 2.5.1~2.5.3에서는 예전 자리 그대로입니다.
+- 2.5.4의 옛 파일(얇아진 generate.routes.js · chats.routes.js · dry-run-route.js)에서는 찾지 않아서 「fail closed」 줄이 남지 않습니다.
+- 확인한 판: 2.5.1 · 2.5.2 · 2.5.3 · 2.5.4. `tests/test-marinara-252.cjs`는 실제 빌드에서 각 줄이 그 판에 있는 파일에만 붙고, 이름마다 한 번은 붙는지 봅니다(마리나라 이미지 안에서 MARINARA_DIRS=/app).
+
 # 0.39.13
 
 - **보내는 메시지 수를 마리나라 밖에서 정하는 곳(예: 셸의 계단식 자르기)이 있으면 그 수를 따릅니다.** 기억 서재가 「답 모델이 직접 보는 메시지 수」를 물을 때, 마리나라에 `globalThis.__memoryChatWindow(chatId, { purpose, body })`가 있으면 먼저 묻습니다. purpose는 `fold`(장면을 접어 둘 자리 · 가장 적게 보일 때의 수)와 `boundary`(이번 답이 보내는 수 · 그 앞 장면을 기억으로 보여 줌) 둘입니다. 답이 없거나 1보다 작은 정수가 아니면 지금처럼 방의 메시지 한도(없으면 30)를 씁니다. 그런 곳이 없는 설치에서는 달라지는 것이 없습니다. 불러올 때 `globalThis.__memoryModuleWindowHook = true`를 남겨 바깥에서 알 수 있게 합니다. 시험: tests/test-host-chat-window.cjs.

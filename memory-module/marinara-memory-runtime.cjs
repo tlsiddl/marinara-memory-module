@@ -14,8 +14,8 @@ const { fileURLToPath } = require('node:url');
 
 const TAG = '[memory-module]';
 /** The Marinara versions these patches were made and tested against. */
-const TESTED_MARINARA = ['2.5.1', '2.5.2'];
-const VERSION = '0.39.13';
+const TESTED_MARINARA = ['2.5.1', '2.5.2', '2.5.3', '2.5.4'];
+const VERSION = '0.39.14';
 const NOTES_DIR = process.env.MEMORY_MODULE_NOTES_DIR || path.join(__dirname, 'notes');
 const DEFAULT_NOTE = '_default.txt';
 /** Last safety net only: the service already keeps the memory within its own limit (40,000 by default). */
@@ -53,7 +53,8 @@ const PATCHES = [
     // call the separately patched cleanGeneratedReply; do not repair twice.
     name: 'speakers',
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]generate\.routes\.js$/,
-    skipIf: /\bcleanGeneratedReply\s*\(/,
+    // 2.5.4 keeps generate.routes.js only as a thin shell that imports run-generation.js (which calls cleanGeneratedReply).
+    skipIf: /\bcleanGeneratedReply\s*\(|services\/generation\/run-generation\.js/,
     anchor: 'if (contentReplaced) {',
     before: true,
     insert: 'try { const fixed = globalThis.__marinaraMemory?.fixSpeakers?.(fullResponse, { chatId: input.chatId, chatMode, isGroupChat, usesIndividualGroupGeneration, impersonate: input.impersonate, charInfo, targetCharId: typeof targetCharId === "undefined" ? undefined : targetCharId }); if (typeof fixed === "string" && fixed !== fullResponse) { fullResponse = fixed; contentReplaced = true; } } catch {}\n',
@@ -61,6 +62,7 @@ const PATCHES = [
   },
   {
     name: 'speakerNamesPrompt',
+    skipIf: /services\/generation\/run-generation\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]generate\.routes\.js$/,
     // Must not depend on comments (Android's esbuild build drops them): the block that opens with the
     // group-chat instruction list. Comments and blank lines in between are tolerated, not required.
@@ -71,6 +73,7 @@ const PATCHES = [
   },
   {
     name: 'speakerPrompt',
+    skipIf: /services\/generation\/run-generation\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]generate\.routes\.js$/,
     anchor: 'const charNames = charInfo.map((c) => c.name);',
     insert: '\ntry { const memorySpeakerInstruction = globalThis.__marinaraMemory?.speakerInstructions?.(input.chatId, charNames); if (memorySpeakerInstruction && chatMode === "roleplay" && !input.impersonate) groupInstructions.push(memorySpeakerInstruction); } catch {}',
@@ -80,6 +83,7 @@ const PATCHES = [
     // The prompt preview shows what a reply gets from nameInstructions (진행 규칙, name labels), where a reply gets it:
     // ahead of the group speaker-tag instructions.
     name: 'namesPreview',
+    skipIf: /services\/prompt\/peek-prompt\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]chats\.routes\.js$/,
     anchorRegex: /^[ \t]*if \(isGroupChat && groupChatMode === "merged" && groupSpeakerColors && chatMode !== "conversation"\) \{/gm,
     before: true,
@@ -88,6 +92,7 @@ const PATCHES = [
   },
   {
     name: 'speakerPreview',
+    skipIf: /services\/prompt\/peek-prompt\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]chats\.routes\.js$/,
     anchor: 'injectIntoOutputFormatOrLastUser(assembled.messages, instructionBlock, { indent: true });',
     insert: '\ntry { const memorySpeakerInstruction = globalThis.__marinaraMemory?.speakerInstructions?.(req.params.id, charNames); if (memorySpeakerInstruction && chatMode === "roleplay") injectIntoOutputFormatOrLastUser(assembled.messages, memorySpeakerInstruction, { indent: true }); } catch {}',
@@ -95,6 +100,7 @@ const PATCHES = [
   },
   {
     name: 'namesDryRun',
+    skipIf: /dry-run\/prepare-dry-run\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]generate[\\/]dry-run-route\.js$/,
     anchor: 'if (wrapLastMessage && !usePromptParts) {',
     before: true,
@@ -103,6 +109,7 @@ const PATCHES = [
   },
   {
     name: 'speakerDryRun',
+    skipIf: /dry-run\/prepare-dry-run\.js/, // 2.5.4: moved (row below)
     target: /[\\/]packages[\\/]server[\\/]dist[\\/]routes[\\/]generate[\\/]dry-run-route\.js$/,
     anchor: 'if (wrapLastMessage && !usePromptParts) {',
     before: true,
@@ -110,6 +117,39 @@ const PATCHES = [
     ok: 'dry-run preview carries the native speaker-tag protocol',
   },
 ];
+
+// Marinara 2.5.4 moved the generation body, the prompt preview and the dry run out of the route files into
+// service files (the route files stay as thin shells, skipped above). Same anchors and inserts, except:
+//   - speakerPrompt: the group speaker line no longer declares charNames, so it anchors on that push instead;
+//   - previews: peekChatPrompt has no request, the chat id is its chatId argument;
+//   - dry run: generate-route-utils.js is three folders up from services/generation/dry-run/.
+// On 2.5.1-2.5.3 these files do not exist, so these rows never load there.
+const SERVICE_254 = {
+  run: /[\\/]packages[\\/]server[\\/]dist[\\/]services[\\/]generation[\\/]run-generation\.js$/,
+  peek: /[\\/]packages[\\/]server[\\/]dist[\\/]services[\\/]prompt[\\/]peek-prompt\.js$/,
+  dry: /[\\/]packages[\\/]server[\\/]dist[\\/]services[\\/]generation[\\/]dry-run[\\/]prepare-dry-run\.js$/,
+};
+{
+  const legacy = (name) => PATCHES.find((p) => p.name === name && p.skipIf);
+  const moved = (name, target, change = {}) => {
+    const { skipIf, ...rest } = legacy(name);
+    return { ...rest, target, ...change, ok: `${rest.ok} (2.5.4)` };
+  };
+  const previewId = (insert) => insert.replaceAll('req.params.id', 'chatId');
+  const dryImport = (insert) => insert.replaceAll('import("./generate-route-utils.js")', 'import("../../../routes/generate/generate-route-utils.js")');
+  PATCHES.push(
+    moved('speakerNamesPrompt', SERVICE_254.run),
+    moved('speakerPrompt', SERVICE_254.run, {
+      anchor: 'groupInstructions.push(groupSpeakerInstruction(charInfo.map((c) => c.name)));',
+      before: true,
+      insert: legacy('speakerPrompt').insert.trim().replaceAll('(input.chatId, charNames)', '(input.chatId, charInfo.map((c) => c.name))') + '\n',
+    }),
+    moved('namesPreview', SERVICE_254.peek, { insert: previewId(legacy('namesPreview').insert) }),
+    moved('speakerPreview', SERVICE_254.peek, { insert: previewId(legacy('speakerPreview').insert) }),
+    moved('namesDryRun', SERVICE_254.dry, { insert: dryImport(legacy('namesDryRun').insert) }),
+    moved('speakerDryRun', SERVICE_254.dry, { insert: dryImport(legacy('speakerDryRun').insert) }),
+  );
+}
 
 function log(message) {
   process.stderr.write(`${TAG} ${message}\n`);
