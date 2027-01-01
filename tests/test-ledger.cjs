@@ -353,6 +353,43 @@ test('a promise for "Monday at 7" gets the real date from the story date', () =>
   assert.equal(L.parseDue({ weekday: '아무' }, '2024-10-18'), null);
 });
 
+test('a due with only a time keeps no day: a missing weekday is not read as Sunday', () => {
+  assert.deepEqual(L.parseDue({ date: null, weekday: null, time: '20:00' }, '2024-10-18'), { date: null, time: '20:00' });
+  assert.deepEqual(L.parseDue({ weekday: '', time: '20:00' }, '2024-10-18'), { date: null, time: '20:00' });
+  assert.deepEqual(L.parseDue({ weekday: '  ', time: '20:00' }, '2024-10-18'), { date: null, time: '20:00' });
+  assert.equal(L.parseDue({}, '2024-10-18'), null);
+  assert.equal(L.parseDue({ date: '사흘 뒤' }, '2024-10-18'), null);
+  assert.deepEqual(L.parseDue({ weekday: '일', time: '20:00' }, '2024-10-18'), { date: '2024-10-20', time: '20:00' });
+});
+
+test('a promise moved to another hour keeps the day it already had', () => {
+  const batch = L.prepareMessages([{ id: 'h1', number: 1, speaker: '하루', role: 'assistant', content: '§RP | 24-10-18 (금) | 14:00 | 서재§ 하루 | "토요일 저녁 일곱 시에 보자."' }]);
+  const later = L.prepareMessages([{ id: 'h2', number: 2, speaker: '하루', role: 'assistant', content: '§RP | 24-10-18 (금) | 15:00 | 서재§ 하루 | "일곱 시 말고 아홉 시로 하자."' }]);
+  const ledger = L.emptyLedger();
+  L.beginBatch(ledger, 0);
+  L.applyResult(ledger, { open: [{ kind: 'promise', title: '저녁 약속', who: '하루', toward: '서아', due: { weekday: '토', time: '19:00' }, evidence: [{ n: '1.1', q: '토요일 저녁' }] }] }, batch);
+  assert.deepEqual(ledger.threads[0].due, { date: '2024-10-19', time: '19:00' });
+  L.applyResult(ledger, { update: [{ id: 'T1', now: '아홉 시로 바꿈', due: { weekday: null, time: '21:00' }, evidence: [{ n: '2.1', q: '아홉 시로 하자' }] }] }, later);
+  assert.deepEqual(ledger.threads[0].due, { date: '2024-10-19', time: '21:00' });
+});
+
+test('a due without a year said late in the year falls in the next year, not long ago', () => {
+  const day = (date, base) => L.parseDue({ date }, base)?.date;
+  assert.equal(day('01-03', '2024-12-28'), '2025-01-03');
+  assert.equal(day('1/15', '2024-11-30'), '2025-01-15');
+  assert.equal(day('01-03', '1766-12-28'), '1767-01-03');
+  // Dates of this year stay as they were: ahead, today, and ones that have only just passed.
+  assert.equal(day('12-30', '2024-12-28'), '2024-12-30');
+  assert.equal(day('12-28', '2024-12-28'), '2024-12-28');
+  assert.equal(day('12-20', '2024-12-28'), '2024-12-20');
+  assert.equal(day('12-25', '2025-01-03'), '2025-12-25');
+  assert.equal(day('10-02', '2024-10-18'), '2024-10-02');
+  // A year that was written is never changed, and 29 February of a year without one is left alone.
+  assert.equal(day('24-01-03', '2024-12-28'), '2024-01-03');
+  assert.equal(day('2024-01-03', '2024-12-28'), '2024-01-03');
+  assert.equal(day('02-29', '2024-12-28'), '2024-02-29');
+});
+
 test('daily life: meals counted per day, sleep length worked out, drinks and smokes are not meals, rollback undoes it', () => {
   const batch = L.prepareMessages([
     { id: 'r1', number: 1, speaker: '하루', role: 'assistant', content: '하루가 스테이크를 먹였다. 서아가 다 먹었다. 하준은 버번을 마셨다.\n§RP | 24-10-18 (금) | 00:12 | 서재§' },

@@ -1273,7 +1273,7 @@ function applyResult(ledger, result, batch, now = new Date().toISOString(), { st
     const period = thread.kind === 'emotion' ? null : dawnFix(parsePeriod(item.period, storyDate(batch) || ledger.storyDate), item, evidence, batch);
     if (period) thread.period = period;
     const due = thread.kind === 'emotion' ? null : dawnFix(parseDue(item.due, storyDate(batch) || ledger.storyDate), item, evidence, batch);
-    if (due) thread.due = due;
+    if (due) thread.due = due.date ? due : { ...due, date: thread.due?.date || null }; // only the hour changed: the day stays
     const learned = castNames(item?.learned, groupCast(ledger));
     if (learned.length && thread.unaware?.length) thread.unaware = thread.unaware.filter((n) => !learned.includes(n));
     if (learned.length && thread.guess?.length) thread.guess = thread.guess.filter((n) => !learned.includes(n));
@@ -2477,12 +2477,15 @@ function parsePeriod(raw, base = null) {
 /**
  * {"weekday":"월","time":"07:00"} → the next Monday on or after the story date; {"date":"24-10-20"} as given.
  * Returns { date, time } (either may be null, but not both) or null.
+ * A date without a year that would lie more than half a year back is the next year's: "01-03" said on 12-28.
  */
 function parseDue(raw, base = null) {
   if (!raw || typeof raw !== 'object') return null;
   const time = /^\d{1,2}:\d{2}$/.test(String(raw.time || '').trim()) ? String(raw.time).trim().padStart(5, '0') : null;
   let date = raw.date ? isoDate(raw.date, base) : null;
-  const wd = WEEKDAYS.indexOf(String(raw.weekday || '').trim().slice(0, 1));
+  if (date && base && addDays(date, 183) < base && !/(?:\d{2}|\d{4})[-./]\d{1,2}[-./]\d{1,2}/.test(String(raw.date))) date = isoDate(raw.date, addDays(base, 183)) || date;
+  const day = String(raw.weekday || '').trim().slice(0, 1);
+  const wd = day ? WEEKDAYS.indexOf(day) : -1; // ''.indexOf is 0: no weekday must not read as Sunday
   if (!date && wd >= 0 && base) {
     const now = new Date(`${base}T00:00:00Z`).getUTCDay();
     date = addDays(base, (wd - now + 7) % 7);
